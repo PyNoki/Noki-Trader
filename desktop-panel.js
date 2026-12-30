@@ -11,16 +11,18 @@
   const current=/Firefox\//.test(navigator.userAgent)?'firefox':/Edg\//.test(navigator.userAgent)?'edge':'chrome';
   let selected=current, expanded=false, selection=0;
   function showConnector(){
-    const stale=connected && app && app.version!==desktop.version;
-    const optional=connected&&!stale;
+    const stale=connected && app && (!desktop.version || app.version!==desktop.version);
+    const optional=connected && !!app && !stale;
+    const loaded=desktop.version?'v'+desktop.version:'an unknown version';
     $('browserSetup').hidden=!optional;
     $('browserSetup').setAttribute('aria-expanded',String(expanded));
     $('connection').hidden=optional&&!expanded;
     $('connectGuide').hidden=!!stale;
     $('reloadBridge').hidden=!stale;
-    label('connectionName',stale?'Refresh your connector':optional?'Browser setup':desktop.wasLinked?'Reconnect to Trade':'Connect PoE 2 Trade');
-    label('connectionText',stale?'Stop all searches, refresh the connector and reload Trade pages to finish updating.':
-      optional?'Connected in this browser. Use the steps below to connect another browser.':
+    label('connectionName',stale?'Refresh your connector':optional?'Browser setup':connected?'Checking connector':desktop.wasLinked?'Reconnect to Trade':'Connect PoE 2 Trade');
+    label('connectionText',stale?browsers[current].name+' loaded '+loaded+'. Noki Trader requires v'+app.version+'. Use Stop all, then Refresh connector and reload your Trade pages. New searches are disabled until the versions match.':
+      optional?browsers[current].name+' is connected with Noki Trader Connector '+loaded+'. Use the steps below to connect another browser.':
+      connected?'Checking the desktop version before enabling searches.':
       desktop.wasLinked?'Your browser connection was interrupted. Refresh this page.':'Use the browser where you sign in to Trade for live searches and imports.');
   }
   function showPath(){
@@ -100,6 +102,8 @@
   };
   function reflect(state){
     app=state;
+    const changed=desktop.requiredVersion!==app.version;
+    desktop.requiredVersion=app.version;
     showPath();
     $('version').hidden=false;
     label('version',app.latest?'Update '+app.latest:'v'+app.version);
@@ -127,6 +131,7 @@
     label('appStatus',app.error || (!working && app.latest?'Noki Trader '+app.latest+' is available.':
       messages[app.phase] || 'Updates come from PyNoki/Noki-Trader on GitHub.'));
     showConnector();
+    if(changed && connected)render();
     if(working)timer=setTimeout(()=>poll().catch(()=>{
       meter.hidden=true;
       label('appStatus',app.status==='updating'?'Follow the update in Noki Trader. Your browser will reopen when it’s ready.':
@@ -137,6 +142,7 @@
     clearTimeout(timer);
     reflect(await desktop.host('state'));
   }
+  desktop.checkVersion=poll;
   async function request(verb){
     if(checking)return;
     if(verb==='update'&&active())throw Error('Use Stop all before updating.');

@@ -48,7 +48,7 @@ async function panel(current, { connected = false, denied = false, state = {}, d
     localStorage: { getItem: key => key === 'noki:daily' ? daily : null },
     window: new EventTarget(), s: { queue: active ? ['next'] : [], slots: {} }, clearTimeout,
     setTimeout(fn, ms) { if (ms === 300) queueMicrotask(fn); else pending.push(fn); },
-    toast() {}, problem(error) { errors.push(error.message); },
+    render() {}, toast() {}, problem(error) { errors.push(error.message); },
   });
   await settle();
   assert.deepEqual(commands, daily === 'off' && state.startupConfigured === false ? ['state', 'startupOff', 'state'] : ['state'], 'setup must not launch a browser on page load');
@@ -174,4 +174,104 @@ test('the dashboard rejects an update while a search is queued', async () => {
   await $('applyDesktop').onclick();
   assert.deepEqual(commands, []);
   assert.deepEqual(errors, ['Use Stop all before updating.']);
+});
+
+// Load the real dashboard and connector panel together so both button states
+// and the outgoing command guard are exercised, including connection races.
+async function dashboard(browser, { installed='0.4.5', loaded='0.4.4', preview }={}) {
+  const elements=new Map(), requests=[];
+  const $=id=>{
+    if(!elements.has(id))elements.set(id,{
+      value:'', classList:{toggle(){}}, addEventListener(){}, contains(){return false;},
+      setAttribute(key,value){this[key]=value;}, removeAttribute(key){delete this[key];}
+    });
+    return elements.get(id);
+  };
+  const host={version:installed,status:'idle',startupConfigured:true};
+  const desktop={
+    start(status,snapshot){this.status=status;this.snapshot=snapshot;},
+    async host(verb){assert.equal(verb,'state');return {...host};},
+    async call(cmd){
+      if(cmd.type==='get')return {state};
+      requests.push(cmd);
+    }
+  };
+  const context=vm.createContext({
+    NokiDesktop:desktop,window:new EventTarget(),CustomEvent,TextEncoder,
+    navigator:{userAgent:agents[browser]},setTimeout(){},clearTimeout(){},setInterval(){},
+    document:{getElementById:$,querySelectorAll:()=>[],querySelector:()=>null,addEventListener(){}},
+    localStorage:{getItem:key=>key==='preview'?JSON.stringify(preview):null,removeItem(){}}
+  });
+  const load=file=>vm.runInContext(readFileSync(join(__dirname,'..',file),'utf8'),context,{filename:file});
+  load('engine.js');
+  load('backup.js');
+  const state=context.TradeEngine.blank();
+  state.presets=['a','b'].map(id=>({id,name:id,league:'Example',price:{currency:''},url:'https://pathofexile2.com/trade/search/poe2/Example/'+id}));
+  load('desk.js');
+  load('desktop-panel.js');
+  await desktop.status(true,loaded);
+  await settle();
+  return {$,desktop,host,requests,state,call:context.call};
+}
+
+for(const browser of ['chrome','firefox']){
+  test(browser+' blocks mismatched starts and leaves Stop and connector refresh available',async()=>{
+    const {$,desktop,requests,state,call}=await dashboard(browser);
+    assert.equal($('connection').hidden,false);
+    assert.match($('connectionText').textContent,/v0\.4\.4.*v0\.4\.5/);
+    assert.equal($('startAll').disabled,true);
+    assert.match($('rows').innerHTML,/data-cmd="start"[^>]*disabled/);
+    assert.equal($('reloadBridge').hidden,false);
+    for(const type of ['start','startAll','retryIndividual','resume']){
+      await assert.rejects(call({type,id:'a'}),/Refresh the browser connector/);
+    }
+    state.settings.packed=true;
+    state.errors.a='Trade host could not load.';
+    desktop.snapshot(state);
+    assert.match($('alerts').innerHTML,/data-cmd="retryIndividual" disabled/);
+    state.errors={};
+    state.slots.a={status:'waiting',since:Date.now(),passed:0,skipped:0};
+    state.held=true;
+    desktop.snapshot(state);
+    assert.match($('alerts').innerHTML,/data-cmd="resume" disabled/);
+    assert.doesNotMatch($('rows').innerHTML,/data-cmd="stop"[^>]*disabled/);
+    assert.equal($('stopAll').disabled,false);
+    await assert.rejects(call({type:'save',id:'a'}),/Refresh the browser connector/);
+    assert.deepEqual(requests,[]);
+    await call({type:'stop',id:'a'});
+    await call({type:'stopAll'});
+    state.slots={};
+    desktop.snapshot(state);
+    await $('reloadBridge').onclick();
+    assert.deepEqual(requests.map(cmd=>cmd.type),['stop','stopAll','reloadConnector']);
+    await desktop.status(true,'0.4.5');
+    assert.equal($('startAll').disabled,false);
+    await $('browserSetup').onclick();
+    assert.match($('connectionText').textContent,/Connector v0\.4\.5/);
+    await call({type:'start',id:'a'});
+    assert.equal(requests.at(-1).type,'start');
+  });
+}
+
+test('an already-open dashboard checks the local EXE again before starting',async()=>{
+  const {$,host,requests,call}=await dashboard('chrome',{loaded:'0.4.5'});
+  assert.equal($('startAll').disabled,false);
+  host.version='0.4.6';
+  await assert.rejects(call({type:'startAll'}),/Refresh the browser connector/);
+  assert.equal($('startAll').disabled,true);
+  assert.match($('connectionText').textContent,/v0\.4\.5.*v0\.4\.6/);
+  assert.deepEqual(requests,[]);
+});
+
+test('the preview migration keeps older limits without restoring the one-tab default',async()=>{
+  const preview={presets:[],settings:{packed:true,cap:8,spacing:4000}};
+  for(const modern of [false,true]){
+    const {requests}=await dashboard('firefox',{loaded:'0.4.5',preview:modern?{...preview,tabModeVersion:1}:preview});
+    const [restore]=requests;
+    assert.equal(restore.type,'restore');
+    const {settings}=JSON.parse(restore.text);
+    assert.equal(settings.packed,modern);
+    assert.equal(settings.cap,8);
+    assert.equal(settings.spacing,4000);
+  }
 });

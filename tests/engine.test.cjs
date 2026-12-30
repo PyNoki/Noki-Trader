@@ -233,15 +233,15 @@ test('reports add only new activity, sanitize fields, bound history and ignore c
   assert.equal(find(s, id), undefined);
 });
 
-test('legacy settings gain packed mode without copying runtime fields and partial edits respect active searches', async () => {
+test('legacy settings default to direct tabs without copying runtime fields and partial edits respect active searches', async () => {
   const { s, ids, send, update, advance } = await fixture(2);
   assert.equal(s.settings.cap, 20);
-  assert.equal(s.settings.packed, true);
+  assert.equal(s.settings.packed, false);
   const legacy = { cap:30, enabled:false, spacing:500, globalGap:0 };
-  assert.deepEqual(readSettings({ ...legacy, armed:true, travelUntil:123 }), { ...legacy, packed:true });
+  assert.deepEqual(readSettings({ ...legacy, armed:true, travelUntil:123 }), { ...legacy, packed:false });
   s.settings = legacy;
   await send('settings', {cap:100});
-  assert.deepEqual(s.settings,{ ...legacy, cap:100, packed:true });
+  assert.deepEqual(s.settings,{ ...legacy, cap:100, packed:false });
   await send('settings',{packed:false});
   await send('settings',legacy);
   assert.deepEqual(s.settings, { ...legacy, packed:false });
@@ -273,7 +273,7 @@ test('100 packed searches use independent frame keys, stay live together and lau
     await open(p);
     return {id:7, groupId:51, frameKey:'frame-' + p.id, control:true};
   };
-  await send('settings',{cap:100});
+  await send('settings',{cap:100,packed:true});
   await send('startAll');
   for (const [index,id] of ids.entries()) {
     const slot = s.slots[id];

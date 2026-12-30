@@ -2,7 +2,7 @@
 (() => {
   'use strict';
   const gap = 5000;
-  const defaults = {cap:20, enabled:true, spacing:3000, globalGap:1500, packed:true};
+  const defaults = {cap:20, enabled:true, spacing:3000, globalGap:1500, packed:false};
   const blank = () => ({
     presets: [], settings: {...defaults},
     retryAt: 0, limited: false, nextAt: 0, pressureUntil: 0,

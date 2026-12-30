@@ -76,7 +76,7 @@ test('v2 preserves both modes and the 100-search cap, and v1 migrates up to the 
   delete legacy.settings.packed;
   const migrated = blank();
   await backup.restore(migrated,JSON.stringify(legacy));
-  assert.deepEqual(migrated.settings,{...legacy.settings,packed:true});
+  assert.deepEqual(migrated.settings,{...legacy.settings,packed:false});
   assert.equal(JSON.parse(backup.exportData(migrated)).version,2);
   for (const extra of [{cap:31},{packed:false},{armed:true}]) {
     const invalid = {...legacy,settings:{...legacy.settings,...extra}};

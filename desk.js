@@ -42,8 +42,18 @@ function problem(err) {
   const el=document.querySelector('dialog[open] .error');
   if(el) el.textContent=err.message; else toast(err.message);
 }
+const canStart=()=>connected && (!desktop || (!!desktop.requiredVersion && desktop.version===desktop.requiredVersion));
 async function call(cmd) {
-  if(connected && desktop)return desktop.call(cmd);
+  if(connected && desktop) {
+    const starts=['start','startAll','retryIndividual','resume'].includes(cmd.type) ||
+      (cmd.type==='save' && (s.slots[cmd.id] || s.queue.includes(cmd.id)));
+    // A dashboard can stay open while Windows replaces the connector files.
+    // Check the running EXE before a start or a save that would restart a search.
+    if(starts && canStart())await desktop.checkVersion();
+    if((starts || (cmd.type==='arm' && cmd.on)) && !canStart())
+      throw Error('Refresh the browser connector before starting searches.');
+    return desktop.call(cmd);
+  }
   if(connected) {
     const res=await webext.runtime.sendMessage(panel?{...cmd,panelWindow:deskWindow}:cmd);
     if(!res?.ok) throw Error(res?.error || 'Reload the dashboard to reconnect.');
@@ -53,7 +63,7 @@ async function call(cmd) {
   if(desktop && desktop.wasLinked)throw Error('Refresh the page to reconnect to your browser.');
   if(!['save','delete','settings','restore'].includes(cmd.type)) throw Error('Load the extension to use live searches.');
   const out=cmd.type==='restore'?await TradeBackup.restore(s,cmd.text):await E.command(s,cmd,{now:()=>Date.now()});
-  localStorage.setItem('preview',JSON.stringify({presets:s.presets,settings:s.settings}));
+  localStorage.setItem('preview',JSON.stringify({presets:s.presets,settings:s.settings,tabModeVersion:1}));
   render();
   return out;
 }
@@ -98,7 +108,7 @@ function row(p,state,text) {
     '<div class="price">'+coin+'<span class="ellipsis" title="'+esc(price(p))+'">'+esc(price(p))+'</span></div>'+
     '<div class="state">'+dot(state,text)+'</div><div class="passed" title="'+(slot?.skipped||0)+' filtered">'+(slot?slot.passed.toLocaleString():'—')+'</div>'+
     '<div class="flex toolsRow">'+tool('view','eye','View live results',!slot)+tool('edit','edit','Edit preset and links')+outbound(p.url,'','icon')+
-    '<button class="switch" data-cmd="'+(on?'stop':'start')+'" aria-label="Toggle '+esc(p.name)+'" title="'+(on?'Stop':'Start')+' search" role="switch" aria-checked="'+on+'" '+(connected?'':'disabled')+'></button></div></div>';
+    '<button class="switch" data-cmd="'+(on?'stop':'start')+'" aria-label="Toggle '+esc(p.name)+'" title="'+(on?'Stop':'Start')+' search" role="switch" aria-checked="'+on+'" '+((on?connected:canStart())?'':'disabled')+'></button></div></div>';
 }
 function renderRows() {
   const query=$('filter').value.trim().toLowerCase(),status=$('status').value;
@@ -122,7 +132,7 @@ function renderRows() {
 }
 function alerts() {
   const gate=E.gate(s), remaining=s.retryAt-Date.now(), queue=s.queue.length;
-  const btn=(cmd,text,off=false)=>'<button data-cmd="'+cmd+'" '+(off?'disabled':'')+'>'+text+'</button>';
+  const btn=(cmd,text,off=false)=>'<button data-cmd="'+cmd+'" '+(off || (['resume','retryIndividual'].includes(cmd) && !canStart())?'disabled':'')+'>'+text+'</button>';
   let html='';
   const box=(title,info,actions,warn=true)=>'<div class="notice '+(warn?'warning':'')+'"><div><b>'+esc(title)+'</b><p>'+esc(info)+'</p></div>'+actions+(queue?btn('cancel','Cancel queue'):'')+'</div>';
   const late=Object.values(s.slots).some(x=>['waiting','connecting','error','closed'].includes(x.status) && Date.now()-x.since>20000);
@@ -149,11 +159,11 @@ function alerts() {
 function render() {
   const slots=Object.values(s.slots), live=slots.filter(x=>x.status==='live').length, cfg=s.settings;
   const paused=s.until>Date.now(), auth=s.auth;
-  label('summary',plural(s.presets.length,'saved preset')+'  ·  '+(cfg.packed!==false?'One Trade tab':'Individual tabs')+'  ·  5s between starts'+(s.external?'  ·  '+plural(s.external,'outside live tab'):''));
+  label('summary',plural(s.presets.length,'saved preset')+'  ·  '+(cfg.packed?'One Trade tab (experimental)':'Individual Trade tabs')+'  ·  5s between starts'+(s.external?'  ·  '+plural(s.external,'outside live tab'):''));
   label('nLive',live);label('limit','/ '+Math.max(0,cfg.cap-(s.external||0)));label('nQueue',s.queue.length);
   for(const [key,id] of [['passed','nPassed'],['skipped','nSkipped']]) label(id,slots.reduce((n,slot)=>n+slot[key],0).toLocaleString());
   setHTML($('session'),auth==='signedIn'?dot('live','Signed in'):auth==='signedOut'?dot('check','Sign in'):dot('off','Check sign-in'));
-  $('startAll').disabled=!connected||!s.presets.some(p=>!s.slots[p.id]&&!s.queue.includes(p.id));
+  $('startAll').disabled=!canStart()||!s.presets.some(p=>!s.slots[p.id]&&!s.queue.includes(p.id));
   $('stopAll').disabled=!(slots.length+s.queue.length);
   $('pause').disabled=!connected||s.limited||(!paused&&!slots.length);
   setHTML($('pause'),paused?ico('play')+'Resume · '+secs(s.until-Date.now()):ico('pause')+'Pause results');
@@ -172,11 +182,12 @@ function render() {
   label('travelTimer',cooldown>0?secs(cooldown):interval==null?'—':interval+'s');
   $('travelTimer').classList.toggle('busy',cooldown>0);
   label('armTravel',armed?'Disarm Grabber':s.armOnStart?'Disable auto-arm':'Arm Grabber');
+  $('armTravel').disabled=!canStart()&&!armed&&!s.armOnStart;
   $('armTravel').setAttribute('aria-pressed',String(armed || !!s.armOnStart));
   const hint=!armed && s.armOnStart?'Grabber will arm when you start a search.':
     !slots.length && armed?'New live searches will arm as they connect.':
     !slots.length?'Start a search to check the Grabber connection.':
-    !slots.some(x=>x.grabber)?'Open a live result and check that Poe Trade Grabber 5.4.4 or later is running.':
+    !slots.some(x=>x.grabber)?(cfg.packed?'Switch to individual Trade tabs if Grabber is missing.':'Check that Tampermonkey is running Poe Trade Grabber 5.4.4 or later in this browser.'):
     !linked.length?'Enable “Allow Noki Trader to arm” in Grabber settings on Trade.':
     !armed?'Uses the travel mode and interval you set in Grabber.':
     cooldown>0?'All linked searches share this cooldown.':
@@ -256,7 +267,7 @@ $('save').addEventListener('submit',async e=>{
 function settings() {
   $('prefs').querySelector('.error').textContent='';
   const cfg=s.settings;
-  $('packed').checked=cfg.packed!==false;
+  $('packed').checked=cfg.packed===true;
   $('packed').disabled=!!(Object.keys(s.slots).length+s.queue.length);
   $('cap').value=cfg.cap;$('enabled').checked=cfg.enabled;
   $('spacing').value=cfg.spacing/1000;$('globalGap').value=cfg.globalGap/1000;
@@ -326,7 +337,9 @@ async function init(){
     for(const id of ['session','bulk','import']) $(id).hidden=true;
     const stored=JSON.parse(localStorage.getItem('preview')||'{}');
     if(stored.presets) s.presets=stored.presets;
-    if(stored.settings)s.settings=E.readSettings(stored.settings);
+    // Older previews saved packed=true by default. Only carry that mode over
+    // after the user has chosen it in the new individual-tab dashboard.
+    if(stored.settings)s.settings=E.readSettings({...stored.settings,packed:stored.tabModeVersion===1 && stored.settings.packed===true});
     if(desktop) {
       desktop.start(async (linked,version)=>{
         if(!linked){

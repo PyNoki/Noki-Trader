@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { gzipSync, gunzipSync } = require('node:zlib');
 require('../links.js');
-const { route, parse, reprice, currencies } = globalThis.TradeLinks;
+const { route, parse, reprice, equivalent, currencies } = globalThis.TradeLinks;
 
 const league = 'Conquerors of Wraeclast';
 const current = 'https://pathofexile2.com/trade/search/poe2/' + encodeURIComponent(league);
@@ -136,5 +136,60 @@ test('host landings are distinct from item, login and query URLs', () => {
       root+'/Bad%2FLeague',root+'/%23',root+'/%20',root+'/%',root+'/a//',root+'//abc',
       root.replace('.com/','.com@e.test/'),root.replace('/trade/','/login/'),root.replace('https:','http:')]){
     assert.equal(landing(bad),null,bad);
+  }
+});
+
+test('a re-encoded Live URL keeps the full query despite different gzip bytes and key order', async () => {
+  const packed = (data, level) => current + '/' + gzipSync(JSON.stringify(data), { level }).toString('base64url');
+  const original = packed(item, 1);
+  const recompressed = packed(item, 9);
+  assert.notEqual(original, recompressed);
+  assert.equal(await equivalent(original, recompressed + '/live'), true);
+  const reordered = Object.fromEntries(Object.entries(structuredClone(item)).reverse());
+  reordered.filters.trade_filters.filters.price = { max: 8, min: 0, option: 'divine' };
+  assert.equal(await equivalent(original, link(reordered)), true);
+  assert.equal(await equivalent(q({ query: reordered }), original), true);
+  assert.equal(await equivalent(q(item), link({ query: reordered }) + '?live=true'), true);
+  assert.equal(await equivalent(route(q(item)).liveUrl, original), true);
+  assert.equal(await equivalent(link({ query: item, sort: {price:'asc'} }),
+    q({ sort: {price:'asc'}, query: reordered })), true);
+});
+
+test('a different league, filter, sort, array order or metadata never inherits the saved search', async () => {
+  const body = { query: structuredClone(item), sort: {price:'desc'}, extra: { flag: true } };
+  body.query.stats.push({ type: 'not', filters: [] });
+  const original = q(body);
+  for (const change of [
+    x => { x.query.filters.trade_filters.filters.price.max = 9; },
+    x => { x.query.filters.trade_filters.filters.price.max = '8'; },
+    x => { delete x.query.filters.trade_filters.filters.price.min; },
+    x => { x.query.filters.trade_filters.disabled = true; },
+    x => { x.query.stats[0].filters[0].value.min++; },
+    x => { x.query.stats.reverse(); },
+    x => { x.query.stats[1].filters = {}; },
+    x => { x.query.status.option = 'available'; },
+    x => { x.sort.price = 'asc'; }, x => { delete x.sort; },
+    x => { x.extra.flag = 1; }, x => { x.extra.other = null; },
+  ]) {
+    const copy = structuredClone(body);
+    change(copy);
+    assert.equal(await equivalent(original, link(copy) + '/live'), false);
+  }
+  assert.equal(await equivalent(original, link(body.query)), false);
+  assert.equal(await equivalent(original, link(body).replace(encodeURIComponent(league), 'Standard')), false);
+  assert.equal(await equivalent(original, link(body) + '?sort=asc'), false);
+});
+
+test('equivalence rejects invalid links and never guesses what a short link resolves to', async () => {
+  const short = current + '/aBc12_3-X';
+  assert.equal(await equivalent(short, older + '/aBc12_3-X/live'), true);
+  assert.equal(await equivalent(short, current + '/aBc12_3-Y'), false);
+  assert.equal(await equivalent(short, link(item)), false);
+  assert.equal(await equivalent(q(item), short), false);
+  for (const bad of [null, current, current + '/live', current + '/H4sI' + 'A'.repeat(100),
+    current.replace('pathofexile2.com', 'example.com') + '/id', q({ query: null }), q({ stats: [], constructor: 'unsafe' }),
+    link({ filters: { trade_filters: { filters: { price: { max: -1 } } } } }), link({ name: 'x'.repeat(300000) })]) {
+    assert.equal(await equivalent(bad, bad), false);
+    assert.equal(await equivalent(link(item), bad), false);
   }
 });

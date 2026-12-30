@@ -190,7 +190,9 @@
     const current=++revision, page=address;
     call({type:'hello'}).then(cfg=>{
       if(current!==revision || suspended || location.href!==page)return;
-      if(child && !cfg?.managed && !managed && attempts<4)throw Error('Waiting for search owner.');
+      // A freshly created tab can still report about:blank to the worker
+      // after the saved search document has already started.
+      if((child || cfg?.retry) && !cfg?.managed && !managed && attempts<4)throw Error('Waiting for search owner.');
       attempts=0;
       activeRoute=cfg?.managed?canonical():'';
       configure(activeRoute?cfg:{managed:false});

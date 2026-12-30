@@ -143,7 +143,7 @@ function browser({firefox = false, documentIds = true, grouping = true, packed =
       async update(key, changes) { return Object.assign(groups.get(key), changes); },
     },
   };
-  chrome.storage.local.data.saved={settings:{enabled:true,cap:20,spacing:3000,globalGap:1500,packed}};
+  chrome.storage.local.data.saved={tabModeVersion:1,settings:{enabled:true,cap:20,spacing:3000,globalGap:1500,packed}};
   if (firefox) {
     chrome.runtime.getURL = path => 'moz-extension://6fbd5cb0-f391-4e46-82d2-fa32b449e555/' + path;
     delete chrome.storage.local.setAccessLevel;
@@ -1411,3 +1411,137 @@ test('sign-in before the first host handshake does not drop the selected preset'
   assert.equal(b.frames.size,0);
   assert.equal(b.removed.length,0);
 });
+
+// A top-level Trade document must retain the exact query independently of
+// browser-specific group APIs, provisional URLs and delayed tab events.
+const belt = {
+  type:'Heavy Belt', status:{option:'securable'},
+  stats:[{type:'and',filters:[{id:'explicit.stat_1',value:{min:55}}]}],
+  filters:{trade_filters:{filters:{price:{max:20,option:'exalted'}}}},
+};
+const share = (query=belt,level=9)=>prefix+gzipSync(JSON.stringify(query),{level}).toString('base64url');
+for (const [name,opts] of [['Chrome',{}],['Firefox',{firefox:true,documentIds:false}]]) {
+  test(name+' opens existing saved filters in the real tab and ignores stale startup events', async()=>{
+    const b=browser(opts);
+    const dash=b.addTab(b.chrome.runtime.getURL('dashboard.html'),22,true);
+    const saved=b.chrome.storage.local.data.saved;
+    delete saved.tabModeVersion;
+    saved.settings.packed=true;
+    saved.settings.cap=42;
+    saved.settings.spacing=7900;
+    saved.armOnStart=true;
+    const url=share(),id=randomUUID();
+    saved.presets=[{id,name:'Heavy Belt',url,originalUrl:url,previousUrl:'',liveUrl:url+'/live'}];
+    await b.call(dash,{type:'start',id});
+    const {settings,slots}=await b.state(dash), t=b.tabs.get(slots[id].tab);
+    assert.equal(settings.packed,false);
+    assert.equal(settings.cap,42);
+    assert.equal(settings.spacing,7900);
+    assert.equal(b.chrome.storage.local.data.saved.tabModeVersion,1);
+    assert.equal(t.url,url);
+    assert.equal(t.windowId,dash.windowId);
+    assert.equal(b.frames.size,0);
+    assert.equal(b.tabs.size,2);
+    assert(!b.messages.some(m=>m.type==='hostPing'));
+    const emit=change=>b.chrome.tabs.onUpdated.emit(t.id,change,{...t,...change});
+    emit({url:'about:blank'});
+    emit({url:'https://pathofexile2.com/login'});
+    const button=liveButton(), view=await b.bridge(t,button);
+    await b.advance(260);
+    assert.equal(button.clicks,1);
+    await view.report({status:'live'});
+    const ctrl=view.links.at(-1);
+    assert.equal(ctrl.armed,true);
+    await view.grab({...grabber(0),key:ctrl.key});
+    emit({status:'loading'});
+    emit({url:'about:blank'});
+    const live=await b.state(dash);
+    assert.equal(live.slots[id].status,'live');
+    assert.equal(live.slots[id].linkedArm,true);
+    assert.deepEqual(live.errors,{});
+    assert.equal(button.clicks,1);
+    assert.deepEqual(b.removed,[]);
+    await b.call(dash,{type:'stopAll'});
+    assert.equal(button.clicks,2);
+    assert.deepEqual(b.removed,[t.id]);
+  });
+
+  test(name+' keeps an ungrouped search if grouping or group styling is unavailable',async()=>{
+    for(const stage of ['group','style','collapse']){
+      const b=browser(opts);
+      const dash=b.addTab(b.chrome.runtime.getURL('dashboard.html'),22,true);
+      delete b.chrome.storage.local.data.saved;
+      const fail=async()=>{throw Error('Group not available');};
+      if(stage==='group')b.chrome.tabs.group=fail;
+      else {
+        const update=b.chrome.tabGroups.update;
+        b.chrome.tabGroups.update=async(id,changes)=>
+          (stage==='style'?changes.title:changes.collapsed)?fail():update(id,changes);
+      }
+      const {id}=await b.call(dash,{type:'save',url:share()});
+      await b.call(dash,{type:'start',id});
+      const state=await b.state(dash);
+      assert.deepEqual(state.errors,{});
+      const t=b.tabs.get(state.slots[id].tab);
+      assert.equal(t.url,share());
+      assert.equal(b.tabs.size,2);
+      assert.deepEqual(b.removed,[]);
+      const button=liveButton();
+      await b.bridge(t,button);
+      await b.advance(270);
+      assert.equal(button.clicks,1);
+      await b.call(dash,{type:'stopAll'});
+      assert.deepEqual(b.removed,[t.id]);
+    }
+  });
+
+  test(name+' retries a provisional blank tab and binds only once when its real URL commits',async()=>{
+    const b=browser(opts),{dash,first,ids:[id]}=await prepare(b,1);
+    const get=b.chrome.tabs.get;
+    let committed=false;
+    b.chrome.tabs.get=async n=>n===first.id&&!committed?{...first,url:'about:blank'}:get(n);
+    b.chrome.tabs.onUpdated.emit(first.id,{url:'about:blank'},first);
+    const button=liveButton();
+    await b.bridge(first,button);
+    assert.equal((await b.state(dash)).slots[id].status,'waiting');
+    assert.equal(button.clicks,0);
+    committed=true;
+    b.chrome.tabs.onUpdated.emit(first.id,{url:first.url},first);
+    await b.advance(260);
+    await b.advance(260);
+    await b.advance(1000);
+    assert.equal(button.clicks,1);
+    assert.equal((await b.state(dash)).slots[id].status,'connecting');
+  });
+
+  test(name+' accepts a re-encoded search, rejects a changed price and preserves the original link',async()=>{
+    const b=browser(opts);
+    const dash=b.addTab(b.chrome.runtime.getURL('dashboard.html'),22,true);
+    const {id}=await b.call(dash,{type:'save',url:share()});
+    await b.call(dash,{type:'start',id});
+    const t=b.tabs.get((await b.state(dash)).slots[id].tab);
+    t.url=share(belt,1);
+    assert.notEqual(t.url,share());
+    b.chrome.tabs.onUpdated.emit(t.id,{url:t.url},t);
+    const s=await b.state(dash);
+    assert(s.slots[id]);
+    assert.equal(s.presets[0].url,share());
+    assert(!('resolvedLiveUrl' in s.slots[id]));
+    const button=liveButton(),view=await b.bridge(t,button);
+    await b.advance(260);
+    assert.equal(button.clicks,1);
+    assert.equal(b.messages.find(m=>m.type==='liveControl').liveUrl,t.url+'/live');
+    await view.report({status:'live'});
+    assert.equal((await b.state(dash)).slots[id].status,'live');
+    const changed=structuredClone(belt);
+    changed.filters.trade_filters.filters.price.max++;
+    t.url=share(changed);
+    b.chrome.tabs.onUpdated.emit(t.id,{url:t.url},t);
+    const lost=await b.state(dash);
+    assert(!lost.slots[id]);
+    assert(lost.errors[id]);
+    await b.call(dash,{type:'stopAll'});
+    assert.equal(button.clicks,1);
+    assert(b.tabs.has(t.id));
+  });
+}

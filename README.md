@@ -29,11 +29,13 @@ The browser connector is required because a localhost page cannot access another
 
 ## Run the watchlist
 
-Switch on one search or press **Start all**. By default Noki keeps the official search pages inside one Trade tab. Use the selector at the top or the dashboard eye button to switch between them. Started searches stay connected concurrently. A queued preset has no live coverage until it starts. Each page still needs memory and its own connection. Closing or reloading the shared tab interrupts all its searches.
+Switch on one search or press **Start all**. Each search opens its saved filters directly in a background tab in the same browser window. Chrome and Firefox group these tabs when available. If grouping fails, the search stays open. Select the eye icon or a recent match to see the managed results. The external arrow opens a separate copy of the saved search.
 
-The shared tab starts on the first preset’s league page. A normal change to the address while Trade loads keeps the searches running if the original page confirms it still has all the searches. Navigating the shared tab to another search or league can disconnect the watchlist. Check **Live** and **Grabber linked** before relying on it. An empty search form with zero live searches has no coverage.
+After updating from 0.4.4 or earlier, refresh the connector and check for **Individual Trade tabs** in the watchlist header. Existing idle watchlists switch once to this mode. Your saved queries, price history, limits and Grabber preferences stay in place. **Browser setup** shows the loaded connector version. If versions differ, use **Stop all** and **Refresh connector** in the updated dashboard. Reload any Trade pages you keep open. If the warning persists, reload the extension from your browser's extension manager and refresh the dashboard.
 
-If a single preset fails to open in the shared tab, **Retry in individual tabs** changes the watchlist setting and starts only that preset. For a larger watchlist, stop all, open **Adjust limits** and clear **Keep searches together in one Trade tab**. This uses individual tabs in a collapsed group. **Dock** keeps controls visible beside the official results. In Firefox, click Noki Trader in the browser toolbar to open the sidebar if prompted. The eye icon and recent match list open the managed page. The external arrow opens the saved static search.
+**Dock** keeps controls visible beside Trade. In Firefox, click Noki Trader in the browser toolbar to open the sidebar if prompted. Each live search needs its own page and connection. A queued preset has no live coverage until it starts.
+
+For an experimental shared tab, stop all searches, open **Adjust limits** and select **Use one Trade tab**. This loads searches in frames, which can interfere with the site's navigation or a userscript. If you see a blank form or Grabber is missing, return to individual tabs. **Retry in individual tabs** switches modes and retries one failed preset. Closing the shared tab interrupts every search inside it.
 
 Starts are at least five seconds apart. Each managed page has up to 20 seconds to display one recognizable, enabled English **Activate Live Search** button. It receives at most one activation click. Green means authentication or an incoming listing confirmed the live feed. If a control is ambiguous or a page stays at **Check Trade**, inspect the page manually. The connector never clicks Travel, Whisper, trade confirmations or sign-in prompts. A separate optional userscript can handle travel if you opt in.
 
@@ -45,7 +47,7 @@ The connector works without a travel script. **Passed** counts listings that mad
 
 For Poe Trade Grabber 5.4.4 or later, set this up once in the same browser profile.
 
-1. Open a managed search with the eye button. Choose the travel mode and interval in Grabber, enable **Allow Noki Trader to arm** and save. Grabber is a separate install.
+1. Open a managed search with the eye button. Choose the travel mode and interval in Grabber, enable **Allow Noki Trader to arm** and save. Grabber is a separate install. If the controls are missing at the top of a filtered Trade page, check that Tampermonkey and Poe Trade Grabber are enabled for that site in this browser profile.
 2. Select **Arm Grabber** in the dashboard. Leave **Arm on future starts in this browser** checked to remember this choice, or clear it for just this session. When remembered, starting one preset or pressing **Start all** arms new searches as they go live. Opening the dashboard alone does not start a search.
 3. Check the Travel panel. **Armed** means every live search has acknowledged Arm. **Partial** means some have. The **Not armed** status filter lists live pages missing acknowledgement. Use the eye icon to open a problem page and check the script or its permission. A sleeping or disconnected page may lose its acknowledgement. **Auto** means the next start will arm Grabber.
 

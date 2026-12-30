@@ -156,6 +156,37 @@
     return link;
   }
 
+  // The site may re-encode a search when switching Live on. Compare parsed
+  // JSON without relying on gzip bytes or object key order. Array order,
+  // omitted keys, primitive types and all fields outside the query matter.
+  function sameJSON(a, b) {
+    if (typeof a === 'number') return a === b && Number.isFinite(a) && Math.abs(a) <= Number.MAX_SAFE_INTEGER;
+    if (a === b) return true;
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false;
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length &&
+      keys.every(key => Object.hasOwn(b, key) && sameJSON(a[key], b[key]));
+  }
+
+  async function equivalent(firstURL, secondURL) {
+    try {
+      const [a, b] = await Promise.all([read(firstURL), read(secondURL)]);
+      if (a.league !== b.league) return false;
+      // route() drops extra URL parameters for display. Do not silently
+      // disregard unknown parameters when authorizing a changed search.
+      for (const input of [firstURL, secondURL]) {
+        for (const [key, value] of new URL(input).searchParams) {
+          if (key !== 'q' && !(key === 'live' && (value === 'true' || value === '1'))) return false;
+        }
+      }
+      if (!a.data || !b.data) return !a.data && !b.data && a.token === b.token;
+      const body = data => data.body === data.query ? { query: data.query } : data.body;
+      getPrice(a.data.price);
+      getPrice(b.data.price);
+      return sameJSON(body(a.data), body(b.data));
+    } catch { return false; }
+  }
+
   function amount(value) {
     if (value == null || (typeof value === 'string' && !value.trim())) return null;
     if (typeof value !== 'number' && !(typeof value === 'string' && /^(?:\d+\.?\d*|\.\d+)$/.test(value.trim()))) {
@@ -219,5 +250,5 @@
     return route(prefix + '/' + token).url;
   }
 
-  globalThis.TradeLinks = Object.freeze({ parse, reprice, route, landing, currencies: Object.freeze(currencies) });
+  globalThis.TradeLinks = Object.freeze({ parse, reprice, route, landing, equivalent, currencies: Object.freeze(currencies) });
 })();

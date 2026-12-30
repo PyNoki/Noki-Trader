@@ -23,7 +23,7 @@
 <main class="wrap">
   <section id="connection" class="panel" hidden>
     <div class="flex"><h2 id="connectionName">Connect PoE 2 Trade</h2><button class="subtle push" id="connectAgain" data-icon="refresh">Refresh</button></div>
-    <p id="connectionText">Choose the browser you use for Trade.</p>
+    <p id="connectionText" role="status">Choose the browser you use for Trade.</p>
     <div id="connectGuide">
       <div class="browserSteps">
         <div>
@@ -133,8 +133,8 @@
   <div class="flex"><h2>Search limits</h2><button type="button" class="icon push quiet" aria-label="Close" data-icon="close" data-cmd="close"></button></div>
   <label>Maximum active searches<input id="cap" type="number" step="1" min="1" max="100" required></label>
   <p class="hint">Up to 100 searches, at least five seconds apart. Your cap is local. Trade can limit connections sooner. Lowering the cap leaves existing searches running.</p>
-  <label class="check"><input type="checkbox" id="packed"> Keep searches together in one Trade tab</label>
-  <p class="hint">Each live search still loads its own Trade page and uses memory. Stop all before switching between one tab and individual tabs.</p>
+  <label class="check"><input type="checkbox" id="packed"> Use one Trade tab (experimental)</label>
+  <p class="hint">By default, each search opens with its saved filters in a separate tab. Noki groups tabs when the browser supports it. In one-tab mode, Trade may open a blank form or Grabber may fail to load. Use Stop all before switching modes.</p>
   <label class="check"><input type="checkbox" id="enabled"> Use smart filtering</label>
   <div class="pair">
     <label>Per search (seconds)<input id="spacing" type="number" step="0.1" min="0" max="120" required></label>
