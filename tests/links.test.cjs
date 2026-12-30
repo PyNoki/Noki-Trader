@@ -124,3 +124,17 @@ test('rejects fake origins, redirects, malformed routes, dangerous object keys a
     await assert.rejects(parse(input));
   }
 });
+
+test('host landings are distinct from item, login and query URLs', () => {
+  const {landing}=TradeLinks;
+  const hash='#noki-host-'+'a'.repeat(32);
+  const root=current.slice(0,current.lastIndexOf('/'));
+  assert.deepEqual(landing(root),{league:'',hash:''});
+  assert.deepEqual(landing(current+'/'+hash),{league,hash});
+  assert.deepEqual(landing(older+hash),{league,hash});
+  for(const bad of [current+'/abc',current+'/live',current+'?q=',current+'?q=x'+hash,root+'/%2e%2E',
+      root+'/Bad%2FLeague',root+'/%23',root+'/%20',root+'/%',root+'/a//',root+'//abc',
+      root.replace('.com/','.com@e.test/'),root.replace('/trade/','/login/'),root.replace('https:','http:')]){
+    assert.equal(landing(bad),null,bad);
+  }
+});

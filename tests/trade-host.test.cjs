@@ -29,11 +29,13 @@ class Node {
     if (this.parent) this.parent.children = this.parent.children.filter(node => node !== this);
     this.parent = null;
   }
-  get isConnected() { return this.tag === 'html' || !!this.parent?.isConnected; }
+  get isConnected() { return this.tag === 'html' || !!(this.parent || this.host)?.isConnected; }
   getRootNode() { return this.parent?.getRootNode() || this; }
   attachShadow(options) {
     assert.equal(options.mode, 'closed');
-    return this.shadow = new Node('shadow');
+    this.shadow = new Node('shadow');
+    this.shadow.host = this;
+    return this.shadow;
   }
   setAttribute(k, value) { this[k] = value; }
   addEventListener(name, cb) { this.events[name] = cb; }
@@ -46,9 +48,20 @@ class Node {
 
 function page({firefox = false, child = false, href = address, waiting = false} = {}) {
   let listener, poll;
-  const calls = [], window = {}, document = new Node('document');
+  const calls = [], window = new Node('window'), document = new Node('document');
   const location = new URL(href);
+  window.navigation = new Node('navigation');
+  const replacements = [];
+  const history = {
+    state: {router: {league:'Standard', previous:3}},
+    replaceState(state, title, next) {
+      replacements.push({state,title,next});
+      location.href = next;
+      window.navigation.fire('currententrychange');
+    }
+  };
   window.top = child ? {} : window;
+  document.readyState = waiting ? 'loading' : 'complete';
   document.createElement = tag => new Node(tag);
   const html = new Node('html');
   const native = new Node('body');
@@ -60,13 +73,13 @@ function page({firefox = false, child = false, href = address, waiting = false} 
     async sendMessage(msg) { calls.push({...msg}); return {ok:true}; },
   };
   const context = vm.createContext({
-    window, document, location, URL, TextEncoder, btoa, [firefox ? 'browser' : 'chrome']:{runtime},
+    window, document, location, history, URL, TextEncoder, btoa, [firefox ? 'browser' : 'chrome']:{runtime},
     setInterval(cb) { poll = cb; return 1; }, clearInterval() {poll = null;},
   });
   for (const script of scripts) script.runInContext(context);
   return {
-    html, native, location, calls, poll:() => poll?.(),
-    ready() { document.documentElement = html; document.fire('DOMContentLoaded'); },
+    window, html, native, location, history, replacements, calls, poll:() => poll?.(),
+    ready() { document.documentElement = html; document.readyState = 'interactive'; document.fire('DOMContentLoaded'); },
     get panel() { return html.children.find(node => node.shadow); },
     find(tag) { return this.panel?.shadow.find(tag) || []; },
     async send(msg, sender = {id:runtime.id,url:runtime.getURL('worker.js')}) {
@@ -165,10 +178,12 @@ for (const firefox of [false,true]) test((firefox ? 'Firefox' : 'Chrome') + ' ke
 
 test('startup before the root exists, SPA body updates and ownership loss', async () => {
   const p = page({waiting:true});
-  await p.send(ping);
-  await p.send(add());
+  assert.equal((await p.send(ping)).ok,false);
+  assert.equal((await p.send(add())).ok,false);
   assert.equal(p.panel, undefined);
   p.ready();
+  assert.deepEqual(await p.send(ping), {ok:true,keys:[]});
+  assert.equal((await p.send(add())).ok,true);
   const [frame] = p.find('iframe');
   assert.equal(frame.src, url);
   p.native.remove();
@@ -176,13 +191,82 @@ test('startup before the root exists, SPA body updates and ownership loss', asyn
   assert.deepEqual(await p.send(ping), {ok:true,keys:[a]});
   assert.equal(p.find('iframe')[0], frame);
   p.panel.remove();
-  assert.deepEqual(await p.send(ping), {ok:true,keys:[]});
+  assert.equal((await p.send(ping)).ok,false);
   assert.equal(p.find('iframe').length, 0);
-  await p.send(add());
-  p.location.hash = '#another-location';
-  assert.equal((await p.send(ping)).ok, false);
-  p.poll();
+  assert.equal((await p.send(add())).ok,false);
   assert.equal(p.panel, undefined);
+});
+
+const hash = '#noki-host-' + hostKey;
+const league = path + '/Conquerors%20of%20Wraeclast';
+for (const firefox of [false,true]) test((firefox ? 'Firefox' : 'Chrome') + ' retains a marked host through league normalization and late fragment loss', async () => {
+  const p=page({firefox,href:league+hash,waiting:true});
+  p.location.href=league+'/';
+  assert.equal((await p.send({...ping,hostKey:b})).ok,false);
+  assert.equal(p.replacements.length,0,'wrong owner repaired a marker');
+  p.ready();
+  assert.deepEqual(await p.send(ping),{ok:true,keys:[]});
+  assert.equal(p.location.href,league+'/'+hash);
+  assert.equal(p.replacements[0].state,p.history.state);
+  p.location.href=league;
+  assert.equal((await p.send(add())).ok,true);
+  assert.equal(p.location.hash,hash);
+  const [first]=p.find('iframe');
+  p.location.href=league.replace('Conquerors','%43onquerors');
+  p.window.navigation.fire('currententrychange');
+  assert.equal(p.location.hash,hash);
+  assert.equal(p.replacements.length,3);
+  p.location.hash='';
+  assert.deepEqual(await p.send(ping),{ok:true,keys:[a]});
+  assert.equal(p.location.hash,hash);
+  assert.equal(p.find('iframe')[0],first);
+  p.location.hash='';
+  p.poll();
+  assert.equal(p.location.hash,hash);
+  assert.equal(p.find('iframe')[0],first);
+});
+
+test('a legacy bare host can normalize to one league and cannot switch afterwards',async()=>{
+  const p=page();
+  p.location.href=league;
+  assert.deepEqual(await p.send(ping),{ok:true,keys:[]});
+  assert.equal(p.location.href,league+hash);
+  p.location.href=path+'/Standard'+hash;
+  assert.equal((await p.send(ping)).ok,false);
+  assert.equal(p.panel,undefined);
+});
+
+test('ordinary documents, search results and unrelated navigations cannot become or resume a host',async()=>{
+  for(const href of [league,league+'/',league+'#other',league+'?q=data'+hash,url+hash]){
+    const p=page({href});
+    p.location.href=league+hash;
+    assert.equal(await p.send(ping),undefined);
+    assert.equal(p.panel,undefined);
+  }
+  for(const next of [league+'#other',league+'#noki-host-'+b,league+'?q=1',path,path+'/Other',url,
+    url+'/live',league.replace('://', '://www.'),'https://pathofexile2.com/login']){
+    const p=page({href:league+hash});
+    await p.send(add());
+    p.location.href=next;
+    assert.equal((await p.send(ping)).ok,false,next);
+    assert.equal(p.panel,undefined);
+    assert.equal(p.replacements.length,0);
+    p.location.href=league+hash;
+    assert.equal((await p.send(add())).ok,false,'revived after invalid navigation');
+  }
+});
+
+test('an unloaded document, missing child or blocked marker repair cannot silently recreate searches',async()=>{
+  for(const lose of [p=>p.window.fire('pagehide'),p=>p.find('iframe')[0].remove(),
+    p=>{p.location.hash='';p.history.replaceState=()=>{throw Error('inactive document');};},
+    p=>{p.location.hash='';p.history.replaceState=()=>{};}]){
+    const p=page({href:league+hash});
+    await p.send(add());
+    lose(p);
+    assert.equal((await p.send(ping)).ok,false);
+    assert.equal((await p.send(add())).ok,false);
+    assert.equal(p.panel,undefined);
+  }
 });
 
 test('switching a large set leaves every other document in place', async () => {

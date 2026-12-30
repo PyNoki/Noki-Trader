@@ -12,7 +12,7 @@ const files = name => readFileSync(join(__dirname, '..', name), 'utf8');
 const ext = 'abcdefghijklmnopabcdefghijklmnop';
 const home = 'chrome-extension://' + ext + '/dashboard.html';
 const prefix = 'https://pathofexile2.com/trade/search/poe2/Example/';
-const hostUrl = /^https:\/\/pathofexile2\.com\/trade\/search\/poe2#noki-host-([0-9a-f]{32})$/;
+const hostUrl = /^https:\/\/pathofexile2\.com\/trade\/search\/poe2\/[^/?#]+\/?#noki-host-([0-9a-f]{32})$/;
 const start = 1900000000000;
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const web = { URL, URLSearchParams, Blob, TextEncoder, TextDecoder, CompressionStream,
@@ -60,7 +60,7 @@ function browser({firefox = false, documentIds = true, grouping = true, packed =
       return {ok:false,error:'Invalid frame key'};
     const frame=frames.get(key);
     if (msg.type==='hostAdd') {
-      if (!msg.url?.startsWith(prefix) || msg.url.endsWith('/live') || !msg.name ||
+      if (!msg.url?.startsWith('https://pathofexile2.com/trade/search/poe2/') || msg.url.endsWith('/live') || !msg.name ||
           (frame && (frame.tab!==tab || frame.url!==msg.url))) return {ok:false,error:'Invalid frame'};
       if (!frame) {
         frameId++;
@@ -1252,4 +1252,162 @@ test('one stuck hostRemove does not delay disarm or roll back successful closes'
   b.chrome.tabs.sendMessage=send;
   await b.call(dash,{type:'stopAll'});
   assert.deepEqual(b.removed,[first.id]);
+});
+
+test('league-specific container survives startup URL events, route normalization and child load updates',async()=>{
+  const b=browser({firefox:true,documentIds:false,packed:true});
+  const dash=b.addTab(b.chrome.runtime.getURL('dashboard.html'),22,true);
+  const league='Conquerors%20of%20Wraeclast';
+  const root=prefix.replace('Example/',league);
+  const price={option:'exalted',max:20};
+  const query={type:'Heavy Belt',status:{option:'securable'},filters:{trade_filters:{filters:{price}}}};
+  const url=root+'/'+gzipSync(JSON.stringify(query)).toString('base64url');
+  const {id}=await b.call(dash,{type:'save',url});
+  await b.call(dash,{type:'arm',on:true});
+  await b.call(dash,{type:'startAll'});
+  const first=b.searches()[0];
+  assert(first.url.startsWith(root+'#noki-host-'));
+  const hash=new URL(first.url).hash;
+  const [a]=b.frames.values();
+  assert.equal(a.url,url);
+  const emit=change=>b.chrome.tabs.onUpdated.emit(first.id,change,{...first});
+  emit({url:'about:blank'});
+  emit({url:root});
+  await connectChild(b,a);
+  await b.child(a,grabber(0));
+  assert.equal((await b.state(dash)).slots[id]?.linkedArm,true);
+  const send=b.chrome.tabs.sendMessage;
+  b.chrome.tabs.sendMessage=async(tabId,msg,opts)=>{
+    if(tabId===first.id && msg.type==='hostPing' && first.url===root+'/')first.url+=hash;
+    return send(tabId,msg,opts);
+  };
+  first.url=root+'/';
+  emit({url:first.url});
+  emit({status:'loading'});
+  emit({status:'complete'});
+  const after=await b.state(dash);
+  assert.equal(first.url,root+'/'+hash);
+  assert.equal(after.slots[id].status,'live');
+  assert.equal(after.slots[id].linkedArm,true);
+  assert.deepEqual(after.errors,{});
+  assert.equal(b.messages.filter(m=>m.type==='liveControl').length,1);
+  assert.equal(b.messages.filter(m=>m.type==='hostAdd').length,1);
+  await b.call(dash,{type:'stopAll'});
+  assert.deepEqual(b.removed,[first.id]);
+});
+
+test('lost marker without original document, changed league, extra parameters or wrong host key revoke ownership',async()=>{
+  for(const next of ['Example','Other#same','Example?sort=1#same','Example/wrong#same','Example#wrong']){
+    const b=browser({packed:true}),{first,dash,ids}=await prepare(b,1);
+    await connectChild(b,[...b.frames.values()][0]);
+    await b.call(dash,{type:'arm',on:true});
+    first.url=prefix.replace('Example/',next.replace('#same',new URL(first.url).hash));
+    b.chrome.tabs.onUpdated.emit(first.id,{url:first.url},first);
+    const state=await b.state(dash);
+    assert.equal(state.armed,false);
+    assert.deepEqual(state.slots,{});
+    assert.match(state.errors[ids[0]],/individual tabs/);
+    assert.equal(b.messages.findLast(msg=>msg.type==='config').cfg.armed,false);
+    await b.call(dash,{type:'stopAll'});
+    assert.deepEqual(b.removed,[]);
+  }
+});
+
+test('only an explicit retry switches a failed preset into one individual tab',async()=>{
+  const b=browser({packed:true}),{first,dash,ids:[id]}=await prepare(b,1);
+  assert.equal((await b.request(dash,{type:'retryIndividual',id})).ok,false);
+  first.url=prefix+'different';
+  b.chrome.tabs.onUpdated.emit(first.id,{url:first.url},first);
+  await b.advance(20000);
+  assert((await b.state(dash)).settings.packed);
+  assert.equal(b.tabs.size,2);
+  await b.call(dash,{type:'retryIndividual',id});
+  const state=await b.state(dash),tab=b.tabs.get(state.slots[id].tab);
+  assert.equal(state.settings.packed,false);
+  assert.equal(tab.url,prefix+'search1');
+  assert.deepEqual(state.errors,{});
+  assert.equal(b.tabs.size,3);
+  assert.equal((await b.request(dash,{type:'retryIndividual',id})).ok,false);
+  await b.call(dash,{type:'stopAll'});
+  assert.deepEqual(b.removed,[tab.id]);
+});
+
+test('a sign-in redirect preserves the watchlist and waits for Resume',async()=>{
+  for(const login of ['login?redir=trade','oauth/authorize']){
+    const b=browser({packed:true}),{first,dash,ids}=await prepare(b,2);
+    first.url='https://pathofexile2.com/'+login;
+    b.chrome.tabs.onUpdated.emit(first.id,{url:first.url},first);
+    const state=await b.state(dash);
+    assert.equal(state.auth,'signedOut');
+    assert.equal(state.armed,false);
+    assert.deepEqual(state.queue,ids);
+    await b.advance(60000);
+    assert.equal(b.searches().length,0);
+    await b.call(dash,{type:'resume'});
+    assert.equal(b.searches().length,1);
+    assert(b.tabs.has(first.id));
+  }
+});
+
+test('100 individual tabs route controls independently and share one acknowledged cooldown',async()=>{
+  const b=browser({packed:false});
+  b.chrome.storage.local.data.saved.settings.cap=100;
+  b.chrome.storage.local.data.saved.armOnStart=true;
+  const {dash,ids}=await prepare(b,100);
+  const pages=[], buttons=ids.map(liveButton);
+  for(const [i,button] of buttons.entries()){
+    if(i)await b.advance(5000);
+    assert.equal(b.searches().length,i+1);
+    const page=await b.bridge(b.searches()[i],button);
+    pages.push(page);
+    assert.equal(page.links.at(-1).armed,false);
+    await b.advance(260);
+    assert.equal(button.clicks,1);
+    await page.report({status:'live',passed:i+1});
+    assert.equal(page.links.at(-1).armed,true);
+  }
+  const tabs=b.searches(), controls=b.messages.filter(m=>m.type==='liveControl');
+  assert.deepEqual(controls.map(m=>[m.tabId,m.options.documentId,m.liveUrl,m.target]),
+    tabs.map(t=>[t.id,'doc-'+t.id,t.url+'/live',true]));
+  b.chrome.alarms.onAlarm.emit({name:'noki-lease'});
+  await settle();
+  const keys=pages.map(p=>p.links.at(-1).key);
+  assert.equal(new Set(keys).size,100);
+  await Promise.all(pages.map((p,i)=>p.grab({...grabber(0),key:keys[i]})));
+  const s=await b.state(dash);
+  assert(ids.every((id,i)=>s.slots[id].linkedArm && s.slots[id].status==='live' && s.slots[id].passed===i+1));
+  const until=b.now()+12000;
+  await pages[0].grab({...grabber(until),key:keys[99]});
+  assert.equal((await b.state(dash)).travelUntil,0);
+  await pages[99].grab({...grabber(until),key:keys[99]});
+  assert.equal((await b.state(dash)).travelUntil,until);
+  assert(pages.every(p=>p.links.at(-1).until===until && p.cfgs.at(-1).travelUntil===until));
+  await b.call(dash,{type:'stop',id:ids[49]});
+  assert.deepEqual(b.removed,[tabs[49].id]);
+  assert(buttons.every((button,i)=>button.clicks===(i===49?2:1)));
+  await b.call(dash,{type:'stopAll'});
+  assert(buttons.every(button=>button.clicks===2));
+  assert.equal(b.searches().length,0);
+});
+
+test('sign-in before the first host handshake does not drop the selected preset',async()=>{
+  const b=browser({packed:true});
+  const dash=b.addTab(home,22,true);
+  const {id}=await b.call(dash,{type:'save',url:prefix+'search1'});
+  const send=b.chrome.tabs.sendMessage;
+  b.chrome.tabs.sendMessage=async(tabId,msg,opts)=>{
+    if(msg.type==='hostPing'){
+      b.tabs.get(tabId).url='https://pathofexile2.com/login';
+      throw Error('The host has navigated');
+    }
+    return send(tabId,msg,opts);
+  };
+  await b.call(dash,{type:'arm',on:true});
+  await b.call(dash,{type:'start',id});
+  const state=await b.state(dash);
+  assert.equal(state.auth,'signedOut');
+  assert.equal(state.armed,false);
+  assert.deepEqual(state.queue,[id]);
+  assert.equal(b.frames.size,0);
+  assert.equal(b.removed.length,0);
 });

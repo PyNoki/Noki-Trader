@@ -68,14 +68,37 @@ async function showHome(windowId) {
 }
 // One real Trade document per live preset. Only the top-level container can
 // manage its own same-origin frames. The tab and the frame both have to match.
-const hubUrl=key=>trade+'#noki-host-'+key;
+const hubUrl=(key,league)=>trade+'/'+encodeURIComponent(league)+'#noki-host-'+key;
+const hostError='The shared Trade tab left its league page. Restart the search or use individual tabs in Adjust limits.';
+const signIn=url=>/^https:\/\/(?:www\.)?pathofexile2\.com\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(?:(?:account\/)?(?:login|sign-in)|oauth\/authorize)(?:[/?#]|$)/i.test(url||'');
+// Browser tab events can be queued while the host is starting. Check the
+// current tab and the original document before treating one as a navigation.
+function hostRoute(hub,tab,probe=false){
+  const url=tabUrl(tab);
+  if(!hub || hub.tab!==tab?.id || !url?.startsWith(trade))return false;
+  const route=TradeLinks.landing(url);
+  return !!route && route.league===(hub.league||'') &&
+    (route.hash==='#noki-host-'+hub.key || (probe && !route.hash));
+}
 const newKey=()=>crypto.randomUUID().replaceAll('-','');
-const hubMatch=(s,t)=>!!t && !!s.hub && s.hub.tab===t.id && tabUrl(t)===hubUrl(s.hub.key);
+const hubMatch=(s,t)=>hostRoute(s.hub,t);
 const slotsFor=(s,tab)=>Object.keys(s.slots).filter(id=>s.slots[id].tab===tab);
 async function hubMessage(hub,type,fields={}) {
   const answer=await bounded(ext.tabs.sendMessage(hub.tab,{type,hostKey:hub.key,...fields},{frameId:0}));
   if(!answer?.ok)throw Error(answer?.error||'Trade host unavailable. Check the Trade page.');
   return answer;
+}
+// Only an isolated host that started with this key can restore a stripped
+// fragment. Never assign ownership to an arbitrary unmarked Trade document.
+async function confirmHost(s,t,checkFrames=false){
+  if(!checkFrames && hubMatch(s,t))return true;
+  if(!hostRoute(s.hub,t,true))return false;
+  try{
+    const {keys}=await hubMessage(s.hub,'hostPing');
+    const present=new Set(keys);
+    if(!slotsFor(s,t.id).every(id=>present.has(s.slots[id].frameKey)))return false;
+    return hubMatch(s,await readTab(t.id));
+  }catch{return false;}
 }
 async function openPacked(p,s) {
   let hub=s.hub;
@@ -84,17 +107,25 @@ async function openPacked(p,s) {
     suspended(s,current.id);
     throw Error('Trade tab is sleeping. Check it before resuming.');
   }
-  if(!hubMatch(s,current)){
+  if(!await confirmHost(s,current)){
     if(Object.values(s.slots).some(slot=>slot.frameKey)) throw Error('Trade host was closed. Check the watchlist.');
-    const key=newKey();
-    const tab=await ext.tabs.create({windowId:s.windowId,active:false,url:hubUrl(key)});
-    hub=s.hub={tab:tab.id,key};
+    const key=newKey(), league=TradeLinks.route(p.liveUrl).league;
+    const tab=await ext.tabs.create({windowId:s.windowId,active:false,url:hubUrl(key,league)});
+    hub=s.hub={tab:tab.id,key,league};
     const deadline=Date.now()+10000;
     for(let i=0;;i++){
       try{await hubMessage(hub,'hostPing');break;}
       catch{
         const current=await readTab(hub.tab);
-        if(!current || i>=50 || Date.now()>=deadline || (tabUrl(current)&&tabUrl(current)!=='about:blank'&&!hubMatch(s,current))){
+        if(signIn(tabUrl(current))){
+          s.auth='signedOut';
+          s.armed=false;
+          s.armSince=0;
+          delete s.hub;
+          s.held=true;
+          return null;
+        }
+        if(!current || i>=50 || Date.now()>=deadline || (tabUrl(current)&&tabUrl(current)!=='about:blank'&&!hostRoute(hub,current,true))){
           if(hubMatch(s,current))await ext.tabs.remove(hub.tab).catch(()=>{});
           delete s.hub;
           throw Error('Trade host could not load. Check sign-in or switch to individual tabs.');
@@ -129,6 +160,7 @@ function suspended(s,tab) {
 function lostHub(s,tab,reason) {
   if(s.hub?.tab!==tab)return;
   for(const id of slotsFor(s,tab)){
+    disarmPage(s.slots[id]);
     E.forget(s,id);
     s.errors[id]=reason;
   }
@@ -138,13 +170,13 @@ function lostHub(s,tab,reason) {
   if(s.queue.length)s.held=true;
 }
 async function closeEmptyHost(hub) {
-  if(!hub || tabUrl(await readTab(hub.tab))!==hubUrl(hub.key))return;
+  if(!hub || !hostRoute(hub,await readTab(hub.tab),true))return;
   const check=await hubMessage(hub,'hostPing');
-  if(check.keys?.length===0 && tabUrl(await readTab(hub.tab))===hubUrl(hub.key))await ext.tabs.remove(hub.tab);
+  if(check.keys?.length===0 && hostRoute(hub,await readTab(hub.tab)))await ext.tabs.remove(hub.tab);
 }
 async function closePacked(slot,p,t,bulk) {
   const hub=cache?.hub;
-  if(!hub || hub.tab!==t.id || tabUrl(t)!==hubUrl(hub.key))return;
+  if(!hostRoute(hub,t,true))return;
   if(!bulk)disarmPage(slot);
   await press(slot,p,false);
   await hubMessage(hub,'hostRemove',{frameKey:slot.frameKey});
@@ -379,13 +411,13 @@ async function stopAll(s) {
 }
 async function dashboard(s,c,sender) {
   const windowId = sender.tab.windowId;
-  if (['get','start','startAll','resume','settings'].includes(c.type)) await countExternal(s);
+  if (['get','start','startAll','retryIndividual','resume','settings'].includes(c.type)) await countExternal(s);
   if (c.type === 'get') {
     await compact(s.group);
     let present;
     if(s.hub){
       const host=await readTab(s.hub.tab);
-      if(!hubMatch(s,host))lostHub(s,s.hub.tab,'Trade host closed. Start again when ready.');
+      if(!await confirmHost(s,host))lostHub(s,s.hub.tab,hostError);
       else if(host.frozen || host.discarded)suspended(s,host.id);
       else present=await hubMessage(s.hub,'hostPing').then(msg=>new Set(msg.keys)).catch(()=>{suspended(s,host.id);return null;});
     }
@@ -413,10 +445,19 @@ async function dashboard(s,c,sender) {
   if (c.type === 'view') {
     const id = s.slots[c.id]?.tab;
     const t = id && await readTab(id);
-    if(s.slots[c.id]?.frameKey && hubMatch(s,t)) await hubMessage(s.hub,'hostView',{frameKey:s.slots[c.id].frameKey});
+    if(s.slots[c.id]?.frameKey && await confirmHost(s,t)) await hubMessage(s.hub,'hostView',{frameKey:s.slots[c.id].frameKey});
     else if (!same(E.find(s,c.id),tabUrl(t))) throw Error('No running page for this search.');
     await activate(t);
     return;
+  }
+  if (c.type==='retryIndividual'){
+    // Opt-in only. Never turn a failed shared start into a burst of tabs.
+    if(!s.settings.packed || Object.keys(s.errors).length!==1 || !s.errors[c.id] || !E.find(s,c.id) || s.queue.length ||
+       Object.keys(s.slots).length || s.limited || s.auth==='signedOut')
+      throw Error('Check the search status before retrying in individual tabs.');
+    s.settings={...s.settings,packed:false};
+    s.held=false;
+    c={type:'start',id:c.id};
   }
   if (['start','startAll','resume','save'].includes(c.type)) s.windowId = windowId;
   const outcome=await E.command(s,c,adapter);
@@ -431,7 +472,7 @@ async function content(s,c,sender,received=Date.now(),knownTab) {
   if (!tab || !official(tab.url)) return;
   const child=sender.frameId>0;
   const id=child ? slotsFor(s,tab.id).find(id=>s.slots[id].frameKey===c.frameKey) : owner(s,tab.id);
-  const managed = id && (child ? hubMatch(s,tab) && same(E.find(s,id),sender.url) &&
+  const managed = id && (child ? (hubMatch(s,tab) || (c.type==='hello' && await confirmHost(s,tab))) && same(E.find(s,id),sender.url) &&
     (s.slots[id].frameId==null || s.slots[id].frameId===sender.frameId) : !s.slots[id].frameKey && same(E.find(s,id),tab.url));
   if(child && !managed)return;
   if(managed && (tab.frozen || tab.discarded)){suspended(s,tab.id);return;}
@@ -587,19 +628,29 @@ ext.tabs.onActivated.addListener(({tabId})=>enqueue(async s=>{
   if (s.group != null && (desktopPorts.has(tabId) || validHome((await readTab(tabId))?.url))) await compact(s.group);
 }));
 ext.tabs.onUpdated.addListener((tabId,change,tab)=>{
-  if (!change.url && !change.discarded && !change.frozen && change.status !== 'loading') return;
+  if (!change.url && !change.discarded && !change.frozen && change.status !== 'loading' &&
+      !(change.status==='complete' && cache?.hub?.tab===tabId)) return;
   enqueue(async s=>{
     const id = owner(s,tabId);
-    if (/^https:\/\/(?:www\.)?pathofexile2\.com\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(?:account\/)?(?:login|sign-in)(?:[/?#]|$)/i.test(change.url || '')) {
-      s.auth='signedOut';
-    }
+    if(s.hub?.tab!==tabId && signIn(change.url))s.auth='signedOut';
     if(s.hub?.tab===tabId){
-      if(change.url && change.url!==hubUrl(s.hub.key))lostHub(s,tabId,'Trade host changed page. Restart when ready.');
-      else if(change.status==='loading' && !change.url && slotsFor(s,tabId).some(id=>s.slots[id].document)){
-        lostHub(s,tabId,'The Trade tab reloaded. Restart these searches.');
-      }
-      else if(change.discarded || change.frozen){
-        suspended(s,tabId);
+      if(change.discarded || change.frozen){suspended(s,tabId);return;}
+      if(change.url || change.status==='loading' || change.status==='complete'){
+        const current=await readTab(tabId);
+        const url=tabUrl(current);
+        if(signIn(url)){
+          const ids=slotsFor(s,tabId);
+          s.auth='signedOut';
+          lostHub(s,tabId,'Sign in to Trade before resuming.');
+          for(const id of ids)delete s.errors[id];
+          s.queue.unshift(...ids);
+          s.held=true;
+        }else if(!await confirmHost(s,current,true)){
+          lostHub(s,tabId,hostError);
+        }else if(!hubMatch(s,current)){
+          // Re-establish any leases withdrawn during a same-document rewrite.
+          for(const id of slotsFor(s,tabId))sendConfig(s,s.slots[id]);
+        }
       }
       return;
     }

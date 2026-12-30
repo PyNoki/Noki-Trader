@@ -126,8 +126,12 @@ function alerts() {
   let html='';
   const box=(title,info,actions,warn=true)=>'<div class="notice '+(warn?'warning':'')+'"><div><b>'+esc(title)+'</b><p>'+esc(info)+'</p></div>'+actions+(queue?btn('cancel','Cancel queue'):'')+'</div>';
   const late=Object.values(s.slots).some(x=>['waiting','connecting','error','closed'].includes(x.status) && Date.now()-x.since>20000);
+  const failed=Object.keys(s.errors);
+  const retry=s.settings.packed && !Object.keys(s.slots).length && !queue && failed.length===1 &&
+      /shared Trade tab|Trade host|individual tabs/i.test(s.errors[failed[0]]);
   if(gate==='rate') html=box('Rate limit detected',remaining>0?'Starts and results are paused for at least '+secs(remaining)+'.':'Cooldown complete. Resume when ready.',btn('resume','Resume',remaining>0));
   else if(gate==='login') html=box('Sign in to PoE 2 Trade','Use the official site in this browser profile. Come back and resume when signed in.',btn('login','Sign in on Trade')+btn('resume','Resume'));
+  else if(retry) html=box('Shared tab could not open the search','Retry switches your watchlist to individual Trade tabs and starts only this preset. You can switch back in Adjust limits.',btn('retryIndividual','Retry in individual tabs'));
   else if(gate==='hold') html=box('Starts paused','Check the search status and resume the queue when ready.',btn('resume','Resume'));
   else if(s.pressureUntil>Date.now()) html=box('Near a Trade limit','Pausing new starts and listing batches for '+secs(s.pressureUntil-Date.now())+' based on the site’s usage headers. Resumes automatically.','',false);
   else if(s.travelUntil>Date.now()) html=box('Shared travel cooldown · '+secs(s.travelUntil-Date.now()),'Live searches stay connected. Starts and results resume together.','',false);
@@ -290,6 +294,9 @@ document.addEventListener('click',async e=>{
       case 'clear':return clearFilter();
       case 'close':return b.closest('dialog').close();
       case 'settings':return settings();
+      case 'retryIndividual':
+        if(!e.isTrusted || !connected || Object.keys(s.errors).length!==1)return;
+        return await call({type,id:Object.keys(s.errors)[0]});
       case 'copy':
         await navigator.clipboard.writeText(b.dataset.href);
         b.textContent='Copied';return;

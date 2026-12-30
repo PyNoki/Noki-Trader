@@ -91,6 +91,20 @@
     return { body, query, price };
   }
 
+  // A container may only occupy an empty Trade landing page. It is never a
+  // saved query, a login redirect, or the result of opening a seller link.
+  function landing(input) {
+    if (typeof input !== 'string' || input.length>2048 || /[\\\x00-\x1f\x7f?]/.test(input)) return null;
+    const parts=/^https:\/\/(?:www\.)?(pathofexile2?\.com)\/(trade2?)\/search\/poe2(?:\/([^/#]+))?\/?(#[^#]*)?$/.exec(input);
+    if(!parts || parts[2] !== (parts[1]==='pathofexile2.com'?'trade':'trade2'))return null;
+    try {
+      const league=decodeURIComponent(parts[3]||'');
+      if(league && (!league.trim() || league.length>128 || league==='.' || league==='..' ||
+        /[\/\\%?#<>\x00-\x1f\x7f]/.test(league)))return null;
+      return {league,hash:parts[4]||''};
+    } catch { return null; }
+  }
+
   function split(input) {
     if (typeof input !== 'string' || input.length > maxUrl) throw invalid();
     const text = input.trim();
@@ -205,5 +219,5 @@
     return route(prefix + '/' + token).url;
   }
 
-  globalThis.TradeLinks = Object.freeze({ parse, reprice, route, currencies: Object.freeze(currencies) });
+  globalThis.TradeLinks = Object.freeze({ parse, reprice, route, landing, currencies: Object.freeze(currencies) });
 })();

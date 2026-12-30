@@ -3,18 +3,44 @@
   'use strict';
   if (window !== window.top) return;
   const key = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
-  const hostKey = location.hash.match(/^#noki-host-([a-f0-9]{32})$/)?.[1];
-  const site = location.hostname.replace(/^www\./, '');
-  const prefix = site === 'pathofexile2.com' ? '/trade' : '/trade2';
-  const here = () => /^https:\/\/(?:www\.)?pathofexile2?\.com$/.test(location.origin) &&
-    location.pathname.replace(/\/$/, '') === prefix + '/search/poe2' &&
-    !location.search && location.hash === '#noki-host-' + hostKey;
-  if (!hostKey || !here()) return;
+  const initial = TradeLinks.landing(location.href);
+  const hostKey = initial?.hash.match(/^#noki-host-([a-f0-9]{32})$/)?.[1];
+  if (!hostKey) return; // Never turn an unmarked document into a host.
+  const origin = location.origin;
+  let league = initial.league;
 
   const firefox = typeof browser !== 'undefined' && browser.runtime.getURL('').startsWith('moz-extension:');
   const runtime = (firefox ? browser : chrome).runtime;
   const frames = new Map();
-  let panel, stage, select, count, selected, watch, awaitingRoot;
+  let panel, stage, select, count, selected, watch, retired = false;
+  let loading = document.readyState === 'loading';
+  if (loading) document.addEventListener('DOMContentLoaded', () => { loading = false; }, {once:true});
+
+  function here() {
+    if (retired) return false;
+    const page = TradeLinks.landing(location.href);
+    if (!runtime.id || !page || location.origin !== origin || (league && league !== page.league) ||
+        (page.hash && page.hash !== initial.hash) || (panel && !panel.isConnected)) return clear();
+    for (const {frame} of frames.values()) if (!frame.isConnected) return clear();
+    // Older hosts started at the bare landing page. Bind its first selected
+    // league, then reject navigation to any other league or search.
+    if (!league) league = page.league;
+    if (!page.hash) {
+      // Trade's router can drop the fragment during same-document startup.
+      // Keep its history state, path and spelling. Child scripts check this
+      // marker at document_start, so repair it before attaching any frames.
+      try {
+        history.replaceState(history.state, '', location.href + initial.hash);
+      } catch { return clear(); }
+      if (location.hash !== initial.hash) return clear();
+    }
+    return true;
+  }
+
+  // The worker also probes on URL changes. Handle the rewrite synchronously
+  // where the Navigation API is available, before a child can start loading.
+  window.navigation?.addEventListener('currententrychange', () => { if (panel) here(); });
+  window.addEventListener('pagehide', clear, {once:true});
 
   function element(tag, text) {
     const el = document.createElement(tag);
@@ -44,18 +70,16 @@
   }
 
   function clear() {
+    retired = true;
     clearInterval(watch);
     panel?.remove();
     panel = selected = stage = select = count = null;
-    awaitingRoot = false;
     frames.clear();
+    return false;
   }
 
   function mount() {
-    if (panel?.isConnected || awaitingRoot) return;
-    // A site replacing the outer document has already torn down its frames.
-    // Do not silently reload those searches outside the worker's launch queue.
-    if (panel) clear();
+    if (panel) return;
     panel = element('div');
     panel.style.cssText = 'all:initial!important;position:fixed!important;inset:0!important;display:block!important;z-index:2147483647!important';
     const shadow = panel.attachShadow({mode:'closed'});
@@ -94,24 +118,15 @@
     bar.append(element('strong', 'Noki Trader'), select, count, home);
     main.append(bar, stage);
     shadow.append(style, main);
-    // Keep the site and its SPA root intact. At document_start the parser may
-    // not have created the document element yet.
-    const attach = () => {
-      awaitingRoot = false;
-      if (panel && here() && !panel.isConnected) document.documentElement.append(panel);
-    };
-    if (document.documentElement) attach();
-    else {
-      awaitingRoot = true;
-      document.addEventListener('DOMContentLoaded', attach, {once:true});
-    }
-    watch = setInterval(() => {
-      if (!runtime.id || !here()) clear();
-    }, 2000);
+    document.documentElement.append(panel);
+    watch = setInterval(here, 2000);
   }
 
   function handle(msg) {
     if (msg.hostKey !== hostKey || !here()) throw Error('Trade host changed.');
+    // The worker retries this handshake. No search can be acknowledged
+    // before its parent document and router have finished parsing.
+    if (loading || !document.documentElement) throw Error('Trade host is still loading.');
     const id = msg.frameKey;
     if (msg.type !== 'hostPing' && !key(id)) throw Error('Invalid search key.');
     if (msg.type === 'hostAdd') {
