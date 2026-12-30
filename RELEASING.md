@@ -14,6 +14,8 @@ Get-FileHash -Algorithm SHA256 -LiteralPath ".\dist\NokiTrader.exe"
 
 The desktop tests briefly bind 127.0.0.1 port 47853. Exit any running Noki Trader tray process before testing. The build embeds an allowlisted ZIP and application icon in `dist\NokiTrader.exe`. Runtime files and both browser connectors are extracted on launch into the user's local app-data directory. Do not commit extracted files, the per-run connector proof, user backups, or compiled executables.
 
+The build runs `desktop/Test-Lifecycle.ps1` on the actual EXE. This starts the Windows message loop with an invisible tray icon, checks for the isolated connector folder, requests shutdown, and requires exit code 0. To repeat the check on a verified download, run `./desktop/Test-Lifecycle.ps1 -Executable ./dist/NokiTrader.exe` with the appropriate file path.
+
 Check the browser with a separate test profile. The executable supports `--test-host` for an isolated temporary connector folder, without launching a browser, showing tray controls or contacting the updater. Only the test host accepts the local shutdown test command. On that host, browser and folder launch requests are dry runs. Check the `Connector` folder in Chrome or Edge and the `Firefox/manifest.json` file in Firefox. The application's real login and live search behavior must be verified separately from fixtures.
 
 ## Publish

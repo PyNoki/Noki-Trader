@@ -17,6 +17,7 @@ namespace TradeDashboard {
         public static void Main(string[] args) {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            bool running = false;
             bool test = args.Length == 1 && args[0] == "--test-host";
             try {
                 if (!test && Releases.HandleUpdate(args)) return;
@@ -28,14 +29,18 @@ namespace TradeDashboard {
                         var signal = ThreadPool.RegisterWaitForSingleObject(show,delegate(object data, bool timedOut) {
                             if(!test) app.RequestOpen();
                         },null,Timeout.Infinite,false);
-                        try { if (!test) Releases.ConfirmStartup(args); Application.Run(app); }
+                        try {
+                            if (!test) Releases.ConfirmStartup(args);
+                            running=true;
+                            Application.Run(app);
+                        }
                         finally {signal.Unregister(null);}
                     }
                 }
             } catch (Exception ex) {
                 Environment.ExitCode=1;
                 if(test || (args.Length>0 && args[0]=="--finish-update")) Console.Error.WriteLine(ex.ToString());
-                else MessageBox.Show("Noki Trader could not start.\n\n"+ex.Message,"Noki Trader",MessageBoxButtons.OK,MessageBoxIcon.Error);
+                else MessageBox.Show((running?"Noki Trader encountered an error.":"Noki Trader could not start.")+"\n\n"+ex.Message,"Noki Trader",MessageBoxButtons.OK,MessageBoxIcon.Error);
             }
         }
     }
@@ -46,6 +51,8 @@ namespace TradeDashboard {
         readonly bool test;
         readonly Loopback server;
         readonly NotifyIcon icon;
+        readonly ContextMenuStrip menu;
+        bool disposed;
         readonly Dictionary<string,byte[]> resources = new Dictionary<string,byte[]>(StringComparer.Ordinal);
         volatile Releases.Release available;
         volatile string status="idle", error="";
@@ -78,19 +85,18 @@ namespace TradeDashboard {
             try {
                 InstallConnector(folder,"manifest.json");
                 InstallConnector(firefoxFolder,"firefox-manifest.json");
-                if(!test) {
-                    artwork=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-                    var menu=new ContextMenuStrip();
-                    menu.Items.Add("Open Noki Trader",null,delegate {Open();});
-                    menu.Items.Add("Chrome and Edge connector",null,delegate {OpenFolder(folder);});
-                    menu.Items.Add("Firefox connector",null,delegate {OpenFolder(firefoxFolder);});
-                    menu.Items.Add("Check for updates",null,delegate {Check(true);});
-                    menu.Items.Add(new ToolStripSeparator());
-                    menu.Items.Add("Exit",null,delegate {ExitThread();});
-                    icon=new NotifyIcon {Icon=artwork,Text="Noki Trader "+version,ContextMenuStrip=menu,Visible=true};
-                    icon.DoubleClick+=delegate {Open();};
-                    Open();
-                }
+                // Exercise the same menu and icon lifetime in the hidden test host.
+                artwork=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                menu=new ContextMenuStrip();
+                menu.Items.Add("Open Noki Trader",null,delegate {Open();});
+                menu.Items.Add("Chrome and Edge connector",null,delegate {OpenFolder(folder);});
+                menu.Items.Add("Firefox connector",null,delegate {OpenFolder(firefoxFolder);});
+                menu.Items.Add("Check for updates",null,delegate {Check(true);});
+                menu.Items.Add(new ToolStripSeparator());
+                menu.Items.Add("Exit",null,delegate {ExitThread();});
+                icon=new NotifyIcon {Icon=artwork,Text="Noki Trader "+version,ContextMenuStrip=menu,Visible=!test};
+                icon.DoubleClick+=delegate {Open();};
+                if(!test)Open();
             }catch {server.Dispose();throw;}
         }
         void InstallConnector(string path,string manifest){
@@ -160,9 +166,14 @@ namespace TradeDashboard {
             catch(Exception ex){error=ex.Message;status="error";MessageBox.Show(error,"Noki Trader update",MessageBoxButtons.OK,MessageBoxIcon.Warning);}
         }
         protected override void Dispose(bool disposing){
-            if(disposing){
+            // WinForms disposes the context when the message loop exits. Main's
+            // using block also disposes it, including when startup fails early.
+            if(disposing && !disposed){
+                disposed=true;
                 server.Dispose();
-                if(icon!=null){icon.Visible=false;icon.ContextMenuStrip.Dispose();icon.Dispose();}
+                icon.Visible=false;
+                icon.Dispose();
+                menu.Dispose();
                 if(artwork!=null)artwork.Dispose();
                 ui.Dispose();
             }

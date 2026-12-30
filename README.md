@@ -4,6 +4,8 @@ A local Windows dashboard for managing Path of Exile 2 Trade searches in Chrome,
 
 [**Download NokiTrader.exe**](https://github.com/PyNoki/Noki-Trader/releases/latest/download/NokiTrader.exe) · [Releases and SHA-256 checksums](https://github.com/PyNoki/Noki-Trader/releases/latest)
 
+**Updating from 0.3.0 or 0.3.1** — the old version can show “Noki Trader could not start” with “Object reference not set” while it exits. If this appears immediately after confirming an update, click **OK** so the updater can continue. If the updater already timed out, close the old app and replace `NokiTrader.exe` with the [latest download](https://github.com/PyNoki/Noki-Trader/releases/latest/download/NokiTrader.exe). Leave the browser connector installed to preserve your presets.
+
 ## First launch
 
 1. Save `NokiTrader.exe` in a writable folder on your Windows PC. Keep its filename for in-place updates. The executable is unsigned. Download it from this repository and compare its SHA-256 hash with the release checksum.

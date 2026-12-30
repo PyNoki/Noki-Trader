@@ -309,7 +309,10 @@ namespace TradeDashboard
                 if (File.Exists(backup)) ProductVersion(backup);
                 original = FileHash(target);
                 ready.Set();
-                Require(parent.WaitForExit(60000), "The previous application did not exit in time.");
+                // v0.3.0 and v0.3.1 can show a misleading startup dialog on exit.
+                // Give the user time to dismiss it before replacing the old file.
+                int wait = ProductVersion(target) <= new Version(0, 3, 1) ? 300000 : 60000;
+                Require(parent.WaitForExit(wait), "The previous application did not exit. Close any Noki Trader error dialog and retry. Your installed copy was kept.");
             }
 
             // The running helper image is locked on Windows. Use a second, verified

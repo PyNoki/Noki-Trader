@@ -166,6 +166,7 @@ using System.Reflection;
             & $testExe
             if ($LASTEXITCODE -ne 0) { throw "$suite tests failed ($LASTEXITCODE)." }
         }
+        & (Join-Path $PSScriptRoot 'Test-Lifecycle.ps1') -Executable $exe
     }
 
     $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($OutputPath))
