@@ -1,6 +1,6 @@
 # Noki Trader
 
-A local Windows dashboard for managing Path of Exile 2 Trade searches in a signed-in Chromium browser. Save a watchlist, edit prices, stagger live searches and open a match in the official Trade site.
+A local Windows dashboard for managing Path of Exile 2 Trade searches in Chrome, Edge or Firefox. Save a watchlist, edit prices, stagger live searches and open a match in the official Trade site.
 
 [**Download NokiTrader.exe**](https://github.com/PyNoki/Noki-Trader/releases/latest/download/NokiTrader.exe) · [Releases and SHA-256 checksums](https://github.com/PyNoki/Noki-Trader/releases/latest)
 
@@ -8,8 +8,11 @@ A local Windows dashboard for managing Path of Exile 2 Trade searches in a signe
 
 1. Save `NokiTrader.exe` in a writable folder on your Windows PC. Keep its filename for in-place updates. The executable is unsigned. Download it from this repository and compare its SHA-256 hash with the release checksum.
 2. Run the EXE. It opens [the local dashboard](http://127.0.0.1:47853/) in your default browser and adds a tray icon. If you normally trade in another profile, open that address there. You can paste links, save presets and edit prices immediately.
-3. For live searches and the on-page button, connect your browser once. In Edge open `edge://extensions`, or in Chrome open `chrome://extensions`. Turn on **Developer mode**, select **Load unpacked**, and select the folder shown by the dashboard. Use **Copy path** to copy the full folder name. The EXE supplies the connector at `%LOCALAPPDATA%\NokiTrader\Connector`.
-4. Refresh the dashboard and any open Trade pages. Use **Open Trade** to check your session. If prompted, sign in on the [official site](https://pathofexile2.com/trade/search/poe2) and press **Resume** back in the dashboard. The app never requests your password, session cookie or API key.
+3. Choose the browser you use for Trade in **Connect PoE 2 Trade**. You can reopen this guide later with **Browser setup**. The browser buttons copy the setup address. If the browser is installed in a custom location, open it manually.
+   - **Chrome** or **Edge** — paste the copied address into a new tab and press Enter. Turn on **Developer mode** and click **Load unpacked**. Select the folder shown by the dashboard, `%LOCALAPPDATA%\NokiTrader\Connector`.
+   - **Firefox** — the button opens **This Firefox**. If needed, paste `about:debugging#/runtime/this-firefox` into a new tab. Click **Load Temporary Add-on…** and select `%LOCALAPPDATA%\NokiTrader\Firefox\manifest.json`. Firefox [removes temporary add-ons on restart](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/). Export your presets before closing Firefox and load the file again after restarting.
+   - **Copy path** copies the folder for Chrome and Edge or the full file path for Firefox. **Open folder** opens the corresponding directory in Explorer.
+4. Click **Refresh** on the dashboard and reload any open Trade pages in that browser. Use **Open Trade** to check your session. If prompted, sign in on the [official site](https://pathofexile2.com/trade/search/poe2) and press **Resume** back in the dashboard. The app never requests your password, session cookie or API key.
 
 The browser connector is required because a localhost page cannot access another site's signed-in tab or operate its buttons directly. Your existing browser profile handles login. Use the same profile for Trade and the dashboard.
 
@@ -24,7 +27,7 @@ The browser connector is required because a localhost page cannot access another
 
 ## Run the watchlist
 
-Switch on one search or press **Start all**. The dashboard collects native Trade pages into a collapsed tab group in the same browser window. Each live search still uses one browser tab. **Dock** keeps controls visible beside the official results. The eye icon and recent match list open the managed page. The external arrow opens the saved static search.
+Switch on one search or press **Start all**. The dashboard collects native Trade pages into a collapsed tab group in the same browser window. Each live search still uses one browser tab. **Dock** keeps controls visible beside the official results. In Firefox, click Noki Trader in the browser toolbar to open the sidebar if prompted. The eye icon and recent match list open the managed page. The external arrow opens the saved static search.
 
 Starts are at least five seconds apart. Each managed page has up to 20 seconds to display one recognizable, enabled English **Activate Live Search** button. It receives at most one activation click. Green means authentication or an incoming listing confirmed the live feed. If a control is ambiguous or a page stays at **Check Trade**, inspect the page manually. The app does not click Travel, Whisper, trade confirmations or sign-in prompts.
 
@@ -47,6 +50,6 @@ The EXE binds only to `127.0.0.1:47853`. It serves the dashboard and updater sta
 
 ## Development and limits
 
-Requires 64-bit Windows with .NET Framework 4.8 and a current desktop Edge or Chrome profile that allows unpacked extensions. See [Building and releasing](RELEASING.md) for the developer workflow.
+Requires 64-bit Windows with .NET Framework 4.8 and a desktop browser profile that allows unpacked extensions in Chrome or Edge, or temporary add-ons in Firefox 139 or later. See [Building and releasing](RELEASING.md) for the developer workflow.
 
 This product isn't affiliated with or endorsed by Grinding Gear Games in any way. Live Trade controls are outside the documented developer API. Review the [site terms](https://www.pathofexile.com/legal/terms-of-use-and-privacy-policy) and [developer policies](https://www.pathofexile.com/developer/docs/index) before use. Site changes or browser suspension may affect detection and live searches.

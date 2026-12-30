@@ -1,16 +1,21 @@
 'use strict';
-importScripts('links.js', 'engine.js', 'backup.js');
+// Firefox loads these in order via background.scripts. Chromium uses a service worker.
+if (typeof importScripts === 'function') importScripts('links.js', 'engine.js', 'backup.js');
+const firefox = typeof browser !== 'undefined' && browser.runtime.getURL('').startsWith('moz-extension:');
+const ext = firefox ? browser : chrome;
 const E = TradeEngine;
-const home = chrome.runtime.getURL('dashboard.html');
+const home = ext.runtime.getURL('dashboard.html');
 const panelUrl = home + '?panel=1';
 const trade = 'https://pathofexile2.com/trade/search/poe2';
-const hosts = chrome.runtime.getManifest().host_permissions.filter(h=>h.startsWith('https://'));
+const hosts = ext.runtime.getManifest().host_permissions.filter(h=>h.startsWith('https://'));
 const desktopOrigin='http://127.0.0.1:47853';
 const desktopPorts=new Map();
+const desktopDocuments=new WeakMap();
+const canGroup = !!(ext.tabs.group && ext.tabGroups?.get && ext.tabGroups?.update);
 const localPage=url=>url===desktopOrigin+'/' || url===desktopOrigin+'/dashboard.html';
 const anchor=t=>validHome(t.url) || (localPage(t.url)&&desktopPorts.has(t.id));
-const tradeTabs = () => chrome.tabs.query({url: hosts});
-const readTab = id => chrome.tabs.get(id).catch(() => null);
+const tradeTabs = () => ext.tabs.query({url: hosts});
+const readTab = id => ext.tabs.get(id).catch(() => null);
 const route = url => { try { return TradeLinks.route(url); } catch { return null; } };
 const tabUrl = tab => tab?.pendingUrl || tab?.url;
 const owner = (s,tab) => Object.keys(s.slots).find(id => s.slots[id].tab === tab);
@@ -23,21 +28,35 @@ async function countExternal(s, tabs) {
 const validHome = url => url?.split('#')[0] === home;
 const official = url => /^https:\/\/(?:www\.)?pathofexile2?\.com\//i.test(url || '');
 const api = hosts.flatMap(h => ['api/trade/*','api/trade2/*'].map(path => h.slice(0,-1) + path));
-const resultConfig = (tab,cfg) => chrome.tabs.sendMessage(tab,{type:'config',cfg}).catch(() => {});
+// Prefer a browser-issued document ID. Older Firefox versions lack it; bind
+// both directions to a UUID created in the isolated top-level content script.
+function documentKey(sender, msg) {
+  if (sender.documentId) return sender.documentId;
+  if (firefox && typeof msg?.docNonce === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(msg.docNonce))
+    return 'nonce:' + msg.docNonce;
+  return '';
+}
+function toDocument(tab, key, msg) {
+  if (firefox && key?.startsWith('nonce:'))
+    return ext.tabs.sendMessage(tab, {...msg,docNonce:key.slice(6)}, {frameId:0});
+  return ext.tabs.sendMessage(tab, msg, key ? {documentId:key} : {frameId:0});
+}
+const resultConfig = (tab,cfg,key) => toDocument(tab,key,{type:'config',cfg}).catch(() => {});
 const compact = async (group) => {
-  if (group == null) return;
-  const tabs = await chrome.tabs.query({groupId: group});
-  if (tabs.length && !tabs.some(t=>t.active)) await chrome.tabGroups.update(group,{collapsed:true}).catch(()=>{});
+  if (group == null || !canGroup) return;
+  const tabs = await ext.tabs.query({groupId: group});
+  if (tabs.length && !tabs.some(t=>t.active)) await ext.tabGroups.update(group,{collapsed:true}).catch(()=>{});
 };
 async function activate(tab) {
-  if (tab.groupId >= 0) await chrome.tabGroups.update(tab.groupId,{collapsed:false}).catch(()=>{});
-  await chrome.tabs.update(tab.id,{active:true});
+  if (canGroup && tab.groupId >= 0) await ext.tabGroups.update(tab.groupId,{collapsed:false}).catch(()=>{});
+  await ext.tabs.update(tab.id,{active:true});
 }
 async function showHome(windowId) {
-  const tabs=await chrome.tabs.query({windowId});
+  const tabs=await ext.tabs.query({windowId});
   const tab = tabs.find(t=>localPage(t.url)&&desktopPorts.has(t.id)) || tabs.find(t=>validHome(t.url));
   if (tab) await activate(tab);
-  else await chrome.tabs.create({windowId,url:home});
+  else await ext.tabs.create({windowId,url:home});
 }
 // Only a managed top-level document receives the narrowly scoped click request.
 async function press(slot,p,target) {
@@ -45,8 +64,8 @@ async function press(slot,p,target) {
   const deadline=Date.now()+(target?1200:400);
   let timer;
   try {
-    const acknowledgement=chrome.tabs.sendMessage(slot.tab,
-      {type:'liveControl',target,liveUrl:p.liveUrl,deadline},{documentId:slot.document});
+    const acknowledgement=toDocument(slot.tab,slot.document,
+      {type:'liveControl',target,liveUrl:p.liveUrl,deadline});
     return await Promise.race([acknowledgement,new Promise(resolve=>{
       timer=setTimeout(()=>resolve('timeout'),target?1250:450);
     })]);
@@ -56,7 +75,7 @@ async function press(slot,p,target) {
 const adapter = {
   now: () => Date.now(),
   async open(p,s) {
-    if (!Number.isInteger(s.windowId) || !(await chrome.tabs.query({windowId:s.windowId})).some(anchor))
+    if (!Number.isInteger(s.windowId) || !(await ext.tabs.query({windowId:s.windowId})).some(anchor))
       throw Error('Open the dashboard in this window to continue.');
     const open = await tradeTabs();
     await countExternal(s,open);
@@ -64,15 +83,16 @@ const adapter = {
     const existing = open.find(t=>isLive(tabUrl(t)) && same(p,tabUrl(t)));
     if (existing) throw Object.assign(Error('Already open on Trade. Close the original live page before starting here.'),{duplicate:true});
     // Keep the official site in control of every live search. Never open a new window.
-    const t = await chrome.tabs.create({windowId:s.windowId,active:false,url:p.liveUrl.slice(0,-'/live'.length)});
+    const t = await ext.tabs.create({windowId:s.windowId,active:false,url:p.liveUrl.slice(0,-'/live'.length)});
+    if (firefox && !canGroup) return {id:t.id, groupId:null, control:true};
     try {
       let groupId;
       if (s.group != null) {
-        const group = await chrome.tabGroups.get(s.group).catch(()=>null);
+        const group = await ext.tabGroups.get(s.group).catch(()=>null);
         if (group?.windowId === t.windowId) groupId = group.id;
       }
-      const id = await chrome.tabs.group({tabIds:[t.id],...(groupId == null ? {createProperties:{windowId:t.windowId}} : {groupId})});
-      if (groupId == null) await chrome.tabGroups.update(id,{title:'Trade',color:'cyan'});
+      const id = await ext.tabs.group({tabIds:[t.id],...(groupId == null ? {createProperties:{windowId:t.windowId}} : {groupId})});
+      if (groupId == null) await ext.tabGroups.update(id,{title:'Trade',color:'cyan'});
       await compact(id);
       return {id:t.id, groupId:id, control:true};
     } catch {
@@ -88,7 +108,7 @@ const adapter = {
     await press(slot,p,false);
     const after=await readTab(t.id);
     if (!after || !same(p,tabUrl(after))) return;
-    await chrome.tabs.remove(t.id).catch(async () => {
+    await ext.tabs.remove(t.id).catch(async () => {
       if (await readTab(t.id)) throw Error('Could not stop a search. Try Stop again.');
     });
   }
@@ -96,7 +116,7 @@ const adapter = {
 let timer, scheduled = 0, cache, serial = Promise.resolve();
 async function state() {
   if (!cache) {
-    const [{saved}, {runtime}] = await Promise.all([chrome.storage.local.get('saved'),chrome.storage.session.get('runtime')]);
+    const [{saved}, {runtime}] = await Promise.all([ext.storage.local.get('saved'),ext.storage.session.get('runtime')]);
     cache = Object.assign(E.blank(),saved,runtime);
   }
   return cache;
@@ -106,14 +126,19 @@ function schedule(s) {
   if (scheduled === due) return;
   clearTimeout(timer);
   scheduled = due;
-  if (!due) { chrome.alarms.clear('trade-start'); return; }
+  if (!due) { ext.alarms.clear('trade-start'); return; }
   const delay = Math.max(0,due - Date.now());
   timer = setTimeout(() => { scheduled = 0; enqueue(s => E.tick(s,adapter)); }, delay);
   // If Chromium suspends the worker it can start late, never in a burst.
-  chrome.alarms.create('trade-start',{when:Math.max(due,Date.now()+30000)});
+  ext.alarms.create('trade-start',{when:Math.max(due,Date.now()+30000)});
 }
 const durable = s => (({presets,settings,limited,retryAt,nextAt,pressureUntil}) =>
   ({presets,settings,limited,retryAt,nextAt,pressureUntil}))(s);
+// Keep document IDs and isolated-world nonces out of dashboard messages.
+function dashboardState(s) {
+  const slots = Object.fromEntries(Object.entries(s.slots).map(([id,{document,...rest}])=>[id,rest]));
+  return {...s,slots};
+}
 function enqueue(operation) {
   const work = serial.then(async () => {
     const prev = await state();
@@ -124,20 +149,23 @@ function enqueue(operation) {
     for (const k in saved) delete runtime[k];
     const changed = JSON.stringify(durable(prev)) !== JSON.stringify(saved);
     const runtimeChanged = Object.keys(runtime).some(k => JSON.stringify(prev[k]) !== JSON.stringify(s[k]));
-    if (changed) await chrome.storage.local.set({saved});
-    if (runtimeChanged) await chrome.storage.session.set({runtime});
+    if (changed) await ext.storage.local.set({saved});
+    if (runtimeChanged) await ext.storage.session.set({runtime});
     cache = s;
     schedule(s);
     if (changed || runtimeChanged) {
       if (JSON.stringify(E.config(s)) !== JSON.stringify(E.config(prev))) {
-        for (const slot of Object.values(s.slots)) resultConfig(slot.tab,E.config(s));
+        for (const slot of Object.values(s.slots)) {
+          if (slot.document) resultConfig(slot.tab,E.config(s),slot.document);
+        }
       }
       const n = Object.values(s.slots).filter(x=>x.status==='live').length;
-      chrome.action.setBadgeBackgroundColor({color:s.limited?'#b45d36':'#16624c'});
-      chrome.action.setBadgeText({text:s.limited?'!':n?String(n):''});
-      chrome.runtime.sendMessage({type:'snapshot',state:s}).catch(()=>{});
+      ext.action.setBadgeBackgroundColor({color:s.limited?'#b45d36':'#16624c'});
+      ext.action.setBadgeText({text:s.limited?'!':n?String(n):''});
+      const snapshot={type:'snapshot',state:dashboardState(s)};
+      ext.runtime.sendMessage(snapshot).catch(()=>{});
       for (const port of desktopPorts.values()) {
-        try {port.postMessage({type:'snapshot',state:s});} catch {}
+        try {port.postMessage(snapshot);} catch {}
       }
     }
     return value;
@@ -167,7 +195,7 @@ async function dashboard(s,c,sender) {
       if (!t || !same(E.find(s,id),tabUrl(t))) E.forget(s,id);
       else if (t.discarded || t.frozen) slot.status='closed';
     }
-    return {state:s};
+    return {state:dashboardState(s)};
   }
   if (c.type === 'import') return importTabs(s);
   if (c.type === 'restore') return TradeBackup.restore(s,c.text);
@@ -175,7 +203,7 @@ async function dashboard(s,c,sender) {
     const recent = c.type === 'login' ? (await tradeTabs()).find(t =>
       t.windowId === windowId && /^https:\/\/(?:www\.)?pathofexile2?\.com\/(?:[a-z-]+\/)?(?:account\/)?login(?:[/?#]|$)/i.test(t.url)) : null;
     if (recent) await activate(recent);
-    else await chrome.tabs.create({windowId,url:trade});
+    else await ext.tabs.create({windowId,url:trade});
     return;
   }
   if (c.type === 'view') {
@@ -193,21 +221,22 @@ async function content(s,c,sender) {
   if (!tab || !official(tab.url)) return;
   const id = owner(s,tab.id);
   const managed = id && same(E.find(s,id),tab.url);
+  const key = documentKey(sender,c);
   if (c.type === 'home') { await showHome(tab.windowId); await compact(s.group); return; }
   if (c.type === 'send') {
     if (!route(tab.url) || route(c.url)?.url !== route(tab.url).url) throw Error('Wait for the search to finish loading.');
     return E.command(s,{type:'save',url:tab.url,dedupe:true},adapter);
   }
   if (c.type === 'hello') {
-    if (!managed || !same(E.find(s,id),sender.url)) return {managed:false};
+    if (!managed || !key || !same(E.find(s,id),sender.url) || !same(E.find(s,id),tabUrl(tab))) return {managed:false};
     const slot=s.slots[id];
-    if (slot.document && slot.document !== sender.documentId) slot.activateBy=0;
-    slot.document = sender.documentId;
-    return {...E.config(s),activateBy:slot.activateBy || 0};
+    if (slot.document && slot.document !== key) slot.activateBy=0;
+    slot.document = key;
+    return {...E.config(s),activateBy:slot.activateBy || 0,...(key.startsWith('nonce:')?{requireNonce:true}:{})};
   }
   if (c.type === 'controlReady' && managed) {
     const slot=s.slots[id], p=E.find(s,id), now=Date.now();
-    if (!sender.documentId || slot.document!==sender.documentId || !same(p,sender.url) ||
+    if (!key || slot.document!==key || !same(p,sender.url) ||
         !same(p,tabUrl(tab)) || !(slot.activateBy>now) || slot.status!=='waiting') return;
     if (s.auth==='signedOut' || s.limited || s.held || s.pressureUntil>now) {
       if (s.limited || s.auth==='signedOut') slot.status=s.limited?'limited':'signedOut';
@@ -228,6 +257,7 @@ async function content(s,c,sender) {
   }
   if (c.type === 'session') {
     if (!/^https:\/\/(?:www\.)?pathofexile2\.com\//i.test(tab.url)) return;
+    if (managed && s.slots[id].document && s.slots[id].document !== key) return;
     if (c.auth === 'signedOut') {
       s.auth = 'signedOut';
       if (managed) s.slots[id].status = 'signedOut';
@@ -237,48 +267,60 @@ async function content(s,c,sender) {
     }
     return;
   }
-  if (managed && c.type === 'feed' && s.slots[id].document === sender.documentId) {
+  if (managed && key && c.type === 'feed' && s.slots[id].document === key && same(E.find(s,id),sender.url)) {
     E.report(s,id,c.report,Date.now());
   }
 }
-chrome.runtime.onMessage.addListener((c,sender,reply)=>{
-  if (sender.id !== chrome.runtime.id || !c?.type) return;
-  if(c.type==='openDock' && sender.tab && sender.frameId===0 && localPage(sender.url) &&
-      desktopPorts.get(sender.tab.id)?.sender.documentId===sender.documentId && sender.documentId) {
-    chrome.sidePanel.open({windowId:sender.tab.windowId}).then(()=>reply({ok:true}),e=>reply({error:e.message}));
-    return true;
+function respond(work,reply) {
+  const result = work.then(value=>({ok:true,value}),err=>({ok:false,error:err.message}));
+  if (firefox) return result;
+  result.then(reply);
+  return true;
+}
+async function openFirefoxDock() {
+  try { await ext.sidebarAction.open(); }
+  catch { throw Error('Click Noki Trader in the Firefox toolbar to open the sidebar.'); }
+}
+ext.runtime.onMessage.addListener((c,sender,reply)=>{
+  if (sender.id !== ext.runtime.id || !c?.type) return;
+  if(c.type==='openDock' && sender.tab && sender.frameId===0 && localPage(sender.url)) {
+    const key = documentKey(sender,c);
+    if (!key || desktopDocuments.get(desktopPorts.get(sender.tab.id)) !== key) return;
+    // Firefox may require the toolbar action instead of a relayed page gesture.
+    if (firefox) return respond(openFirefoxDock(),reply);
+    return respond(ext.sidePanel.open({windowId:sender.tab.windowId}),reply);
   }
   if (sender.url === panelUrl && Number.isInteger(c.panelWindow)) {
-    enqueue(async s=>{
+    return respond(enqueue(async s=>{
       const windowId = c.panelWindow;
       if (['start','startAll','resume','save'].includes(c.type) &&
-          !(await chrome.tabs.query({windowId})).some(anchor)) {
-        await chrome.tabs.create({windowId,url:home,active:false});
+          !(await ext.tabs.query({windowId})).some(anchor)) {
+        await ext.tabs.create({windowId,url:home,active:false});
       }
       return dashboard(s,c,{tab:{windowId}});
-    }).then(value=>reply({ok:true,value}),err=>reply({ok:false,error:err.message}));
-    return true;
+    }),reply);
   }
   if (!sender.tab || sender.frameId !== 0) return;
   const admin = validHome(sender.url);
   if (!admin && !official(sender.url)) return;
-  enqueue(s=>admin ? dashboard(s,c,sender) : content(s,c,sender))
-    .then(value=>reply({ok:true,value}),err=>reply({ok:false,error:err.message}));
-  return true;
+  return respond(enqueue(s=>admin ? dashboard(s,c,sender) : content(s,c,sender)),reply);
 });
-chrome.action.onClicked.addListener(t=>showHome(t.windowId));
-chrome.alarms.onAlarm.addListener(a=>{
+ext.action.onClicked.addListener(t=>{
+  if (firefox && ext.sidebarAction?.open) return openFirefoxDock().catch(()=>showHome(t.windowId));
+  return showHome(t.windowId);
+});
+ext.alarms.onAlarm.addListener(a=>{
   if (a.name === 'trade-start') { scheduled=0; enqueue(s=>E.tick(s,adapter)); }
 });
-chrome.tabs.onRemoved.addListener(tab=>enqueue(s=>{
+ext.tabs.onRemoved.addListener(tab=>enqueue(s=>{
   const id = owner(s,tab);
   if (id) E.forget(s,id);
   if (s.external) return countExternal(s);
 }));
-chrome.tabs.onActivated.addListener(({tabId})=>enqueue(async s=>{
+ext.tabs.onActivated.addListener(({tabId})=>enqueue(async s=>{
   if (s.group != null && (desktopPorts.has(tabId) || validHome((await readTab(tabId))?.url))) await compact(s.group);
 }));
-chrome.tabs.onUpdated.addListener((tabId,change,tab)=>{
+ext.tabs.onUpdated.addListener((tabId,change,tab)=>{
   if (!change.url && !change.discarded && !change.frozen && change.status !== 'loading') return;
   enqueue(async s=>{
     const id = owner(s,tabId);
@@ -307,7 +349,7 @@ chrome.tabs.onUpdated.addListener((tabId,change,tab)=>{
     }
   });
 });
-chrome.webRequest.onHeadersReceived.addListener(d=>{
+ext.webRequest.onHeadersReceived.addListener(d=>{
   const {pause,restricted} = E.headroom(d.responseHeaders);
   if (!pause && !restricted && d.statusCode !== 429 && d.statusCode !== 401) return;
   const header = d.responseHeaders?.find(h=>h.name.toLowerCase()==='retry-after');
@@ -324,15 +366,15 @@ chrome.webRequest.onHeadersReceived.addListener(d=>{
     }
   });
 },{urls:api},['responseHeaders']);
-chrome.runtime.onInstalled.addListener(()=>{
-  chrome.storage.local.setAccessLevel({accessLevel:'TRUSTED_CONTEXTS'});
+ext.runtime.onInstalled.addListener(()=>{
+  ext.storage.local.setAccessLevel?.({accessLevel:'TRUSTED_CONTEXTS'});
 });
 
 // Isolated content script on the EXE's fixed loopback page. Require proof from the
 // running host and bind the connection to this exact top-level document.
-chrome.runtime.onConnect?.addListener(port=>{
+ext.runtime.onConnect?.addListener(port=>{
   const sender=port.sender;
-  if (port.name!=='noki-local' || !sender?.tab || sender.id!==chrome.runtime.id ||
+  if (port.name!=='noki-local' || !sender?.tab || sender.id!==ext.runtime.id ||
       sender.frameId!==0 || !localPage(sender.url)) {port.disconnect();return;}
   const tabId=sender.tab.id;
   let ended=false;
@@ -344,11 +386,13 @@ chrome.runtime.onConnect?.addListener(port=>{
     if(ended)return;
     if (msg?.type==='hello') {
       try {
-        const r=await fetch(chrome.runtime.getURL('noki-install.json'),{cache:'no-store'});
+        const r=await fetch(ext.runtime.getURL('noki-install.json'),{cache:'no-store'});
         const local=await r.json();
-        if(ended || !/^[a-f0-9]{64}$/.test(local.proof) || msg.proof!==local.proof) throw Error();
+        const key=documentKey(sender,msg);
+        if(!key || ended || !/^[a-f0-9]{64}$/.test(local.proof) || msg.proof!==local.proof) throw Error();
         desktopPorts.set(tabId,port);
-        port.postMessage({type:'ready',version:chrome.runtime.getManifest().version});
+        desktopDocuments.set(port,key);
+        port.postMessage({type:'ready',version:ext.runtime.getManifest().version});
       } catch {port.disconnect();}
       return;
     }
@@ -359,7 +403,7 @@ chrome.runtime.onConnect?.addListener(port=>{
         if(ended || !localPage(tabUrl(tab)) || desktopPorts.get(tabId)!==port)throw Error('Reconnect Noki Trader.');
         if(msg.cmd?.type==='reloadConnector'){
           if(s.queue.length||Object.keys(s.slots).length)throw Error('Stop all searches before refreshing the connector.');
-          setTimeout(()=>chrome.runtime.reload(),200);
+          setTimeout(()=>ext.runtime.reload(),200);
           return;
         }
         return dashboard(s,msg.cmd,{tab});

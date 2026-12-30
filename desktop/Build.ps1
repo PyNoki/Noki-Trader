@@ -49,9 +49,34 @@ foreach ($name in $declared) {
     if ($assets -cnotcontains $name) { throw "Unapproved asset in manifest.json ($name)." }
 }
 
+# Keep permissions and Trade match patterns in sync. Firefox uses event pages
+# and a sidebar instead of the Chromium service worker and side panel.
+function New-FirefoxManifest {
+    $firefox=Get-Content -LiteralPath (Join-Path $root 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $firefox.PSObject.Properties.Remove('minimum_chrome_version')
+    $firefox.PSObject.Properties.Remove('side_panel')
+    $firefox.permissions=@($firefox.permissions | Where-Object { $_ -ne 'sidePanel' })
+    $firefox.background = [pscustomobject]@{scripts=@('links.js','engine.js','backup.js','worker.js')}
+    $firefox | Add-Member -NotePropertyName 'sidebar_action' -NotePropertyValue @{
+        default_title='Noki Trader'
+        default_panel='dashboard.html?panel=1'
+        default_icon='icons/mark-32.png'
+        open_at_install=$false
+    }
+    $firefox | Add-Member -NotePropertyName 'browser_specific_settings' -NotePropertyValue @{
+        gecko=@{ id='noki-trader@pynoki.github.io'; strict_min_version='139.0' }
+    }
+    return ($firefox | ConvertTo-Json -Depth 30)
+}
+
 function New-NokiPayload([string]$Path) {
     $zip = [IO.Compression.ZipFile]::Open($Path, [IO.Compression.ZipArchiveMode]::Create)
     try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes((New-FirefoxManifest))
+        $entry = $zip.CreateEntry('firefox-manifest.json',[IO.Compression.CompressionLevel]::Optimal)
+        $entry.LastWriteTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+        $stream=$entry.Open()
+        try { $stream.Write($bytes,0,$bytes.Length) } finally { $stream.Dispose() }
         foreach ($name in ($assets | Sort-Object)) {
             $file = Get-Item -LiteralPath (Join-Path $root $name)
             if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -122,7 +147,8 @@ using System.Reflection;
         '/target:winexe', '/main:TradeDashboard.Program', "/out:$exe",
         "/win32icon:$iconPath", "/resource:$zipPath,payload.zip",
         $assemblyInfo, (Join-Path $PSScriptRoot 'Program.cs'),
-        (Join-Path $PSScriptRoot 'Loopback.cs'), (Join-Path $PSScriptRoot 'Releases.cs')
+        (Join-Path $PSScriptRoot 'Loopback.cs'), (Join-Path $PSScriptRoot 'Releases.cs'),
+        (Join-Path $PSScriptRoot 'BrowserSetup.cs')
     )
     $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
     if ($info.FileVersion -ne $fileVersion -or $info.ProductName -ne 'Noki Trader') {
@@ -130,10 +156,10 @@ using System.Reflection;
     }
 
     if ($Test) {
-        foreach ($suite in 'Release', 'Loopback') {
+        foreach ($suite in 'Release', 'Loopback', 'BrowserSetup') {
             $source = Join-Path $PSScriptRoot ($suite + 'Tests.cs')
             if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { continue }
-            $implementation = if ($suite -eq 'Release') { 'Releases.cs' } else { 'Loopback.cs' }
+            $implementation = if ($suite -eq 'Release') { 'Releases.cs' } else { $suite + '.cs' }
             $testExe = Join-Path $work ($suite + 'Tests.exe')
             $define = '/define:' + $suite.ToUpperInvariant() + '_TESTS'
             Invoke-NokiCompiler @('/target:exe', "/out:$testExe", $define, $source, (Join-Path $PSScriptRoot $implementation))
@@ -147,7 +173,7 @@ using System.Reflection;
     Write-Host "Built Noki Trader $version at $OutputPath"
 } finally {
     # Only the named compiler inputs and outputs in this run's private staging folder.
-    foreach ($file in 'payload.zip', 'NokiTrader.ico', 'Version.cs', 'NokiTrader.exe', 'ReleaseTests.exe', 'LoopbackTests.exe') {
+    foreach ($file in 'payload.zip', 'NokiTrader.ico', 'Version.cs', 'NokiTrader.exe', 'ReleaseTests.exe', 'LoopbackTests.exe', 'BrowserSetupTests.exe') {
         [IO.File]::Delete((Join-Path $work $file))
     }
     [IO.Directory]::Delete($work)

@@ -2,7 +2,7 @@
 (() => {
   'use strict';
   if(!connected && !desktop)return;
-  const U=TradeUpdates, current=desktop?'':chrome.runtime.getManifest().version;
+  const U=TradeUpdates, current=desktop?'':webext.runtime.getManifest().version;
   let info={repository:'',automatic:true,checked:0,latest:'',failed:false};
   let busy=false;
   const message=msg=>label('releaseStatus',msg);
@@ -37,7 +37,7 @@
     $('daily').disabled=busy;
   }
   async function store(){
-    await chrome.storage.local.set({releaseChannel:info});
+    await webext.storage.local.set({releaseChannel:info});
     reflect();
   }
   async function check(manual){
@@ -84,7 +84,7 @@
     try {
       const {state}=await call({type:'get'});
       if(state.queue.length||Object.keys(state.slots).length)throw Error('Use Stop all before reloading to avoid leaving live searches behind.');
-      chrome.runtime.reload();
+      webext.runtime.reload();
     }catch(err){fail(err);}
   };
   $('exportFile').onclick=()=>{
@@ -117,17 +117,17 @@
   };
   if(desktop)return;
   async function initChannel(){
-    const {releaseChannel}=await chrome.storage.local.get('releaseChannel');
+    const {releaseChannel}=await webext.storage.local.get('releaseChannel');
     if(releaseChannel){
       info={...info,...releaseChannel};
     }else{
-      const data=await (await fetch(chrome.runtime.getURL('channel.json'))).json();
+      const data=await (await fetch(webext.runtime.getURL('channel.json'))).json();
       if(data.repository)info.repository=U.repository(data.repository);
     }
     reflect();
     if(info.repository && info.automatic && Date.now()-info.checked>=86400000)await check(false);
   }
-  chrome.storage.onChanged.addListener((changes,area)=>{
+  webext.storage.onChanged.addListener((changes,area)=>{
     if(area!=='local'||!changes.releaseChannel?.newValue)return;
     info=changes.releaseChannel.newValue;
     if(!$('maintenance').open)reflect();

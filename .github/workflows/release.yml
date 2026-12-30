@@ -46,7 +46,7 @@ jobs:
       - name: Compile the Windows app and run the desktop tests
         shell: powershell
         run: |
-          foreach ($testFile in 'desktop/ReleaseTests.cs','desktop/LoopbackTests.cs') {
+          foreach ($testFile in 'desktop/ReleaseTests.cs','desktop/LoopbackTests.cs','desktop/BrowserSetupTests.cs') {
             if (-not (Test-Path -LiteralPath $testFile -PathType Leaf)) { throw "Missing $testFile" }
           }
           .\desktop\Build.ps1 -Test
@@ -60,9 +60,17 @@ jobs:
           if (-not $resource) { throw 'Missing embedded payload.' }
           $payload = [IO.Compression.ZipArchive]::new($resource)
           try {
-            foreach ($file in 'manifest.json','channel.json','dashboard.html','desktop-client.js','desktop-panel.js','localhost-bridge.js') {
+            foreach ($file in 'manifest.json','firefox-manifest.json','channel.json','dashboard.html','desktop-client.js','desktop-panel.js','localhost-bridge.js') {
               $entry = $payload.GetEntry($file)
               if (-not $entry -or $entry.Length -eq 0) { throw "Missing embedded $file" }
+            }
+            $reader=[IO.StreamReader]::new($payload.GetEntry('firefox-manifest.json').Open())
+            try { $firefox=$reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+            if ($firefox.version -ne $env:RELEASE_TAG.Substring(1) -or
+                $firefox.background.scripts -notcontains 'worker.js' -or
+                $firefox.permissions -contains 'sidePanel' -or
+                $firefox.sidebar_action.default_panel -ne 'dashboard.html?panel=1') {
+              throw 'Firefox manifest failed verification.'
             }
           } finally {
             $payload.Dispose()

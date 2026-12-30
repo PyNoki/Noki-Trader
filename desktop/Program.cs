@@ -42,7 +42,7 @@ namespace TradeDashboard {
 
     internal sealed class Trader : ApplicationContext {
         readonly Control ui = new Control();
-        readonly string folder, version, proof, channel;
+        readonly string folder, firefoxFolder, version, proof, channel;
         readonly bool test;
         readonly Loopback server;
         readonly NotifyIcon icon;
@@ -57,6 +57,7 @@ namespace TradeDashboard {
             version=Assembly.GetExecutingAssembly().GetName().Version.ToString(3);
             folder=Path.Combine(test?Path.Combine(Path.GetTempPath(),"NokiTrader-Test-"+Process.GetCurrentProcess().Id):
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"NokiTrader"),"Connector");
+            firefoxFolder=Path.Combine(Path.GetDirectoryName(folder),"Firefox");
             var bytes=new byte[32];
             using (var rng=RandomNumberGenerator.Create()) rng.GetBytes(bytes);
             proof=BitConverter.ToString(bytes).Replace("-","").ToLowerInvariant();
@@ -75,18 +76,14 @@ namespace TradeDashboard {
             server=new Loopback(web,Api);
             server.Start();
             try {
-                Directory.CreateDirectory(folder);
-                foreach(var item in resources) {
-                    var target=Path.Combine(folder,item.Key);
-                    Directory.CreateDirectory(Path.GetDirectoryName(target));
-                    Install(target,item.Value);
-                }
-                Install(Path.Combine(folder,"noki-install.json"),Encoding.UTF8.GetBytes(Json(new {proof=proof})));
+                InstallConnector(folder,"manifest.json");
+                InstallConnector(firefoxFolder,"firefox-manifest.json");
                 if(!test) {
                     artwork=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
                     var menu=new ContextMenuStrip();
                     menu.Items.Add("Open Noki Trader",null,delegate {Open();});
-                    menu.Items.Add("Open connector folder",null,delegate {OpenFolder();});
+                    menu.Items.Add("Chrome and Edge connector",null,delegate {OpenFolder(folder);});
+                    menu.Items.Add("Firefox connector",null,delegate {OpenFolder(firefoxFolder);});
                     menu.Items.Add("Check for updates",null,delegate {Check(true);});
                     menu.Items.Add(new ToolStripSeparator());
                     menu.Items.Add("Exit",null,delegate {ExitThread();});
@@ -95,6 +92,16 @@ namespace TradeDashboard {
                     Open();
                 }
             }catch {server.Dispose();throw;}
+        }
+        void InstallConnector(string path,string manifest){
+            Directory.CreateDirectory(path);
+            foreach(var item in resources){
+                if(item.Key=="firefox-manifest.json")continue;
+                var target=Path.Combine(path,item.Key);
+                Directory.CreateDirectory(Path.GetDirectoryName(target));
+                Install(target,item.Key=="manifest.json"?resources[manifest]:item.Value);
+            }
+            Install(Path.Combine(path,"noki-install.json"),Encoding.UTF8.GetBytes(Json(new {proof=proof})));
         }
         static void Install(string path,byte[] data) {
             if(File.Exists(path) && System.Linq.Enumerable.SequenceEqual(File.ReadAllBytes(path),data)) return;
@@ -106,18 +113,25 @@ namespace TradeDashboard {
             }finally{if(File.Exists(temp))File.Delete(temp);}
         }
         void Open(){Process.Start(new ProcessStartInfo(Loopback.Origin+"/"){UseShellExecute=true});}
-        void OpenFolder(){Process.Start(new ProcessStartInfo(folder){UseShellExecute=true});}
+        static void OpenFolder(string path){Process.Start(new ProcessStartInfo(path){UseShellExecute=true});}
         internal void RequestOpen(){if(!ui.IsDisposed)ui.BeginInvoke((Action)Open);}
         static string Json(object obj){return new JavaScriptSerializer().Serialize(obj);}
         string Api(string verb){
             if(verb=="proof")return Json(new{proof=proof});
             if(verb=="exit-test" && test) ui.BeginInvoke((Action)ExitThread);
-            else if(verb=="folder"&&!test) ui.BeginInvoke((Action)OpenFolder);
+            else if(verb=="folder" || verb=="firefoxFolder"){
+                if(!test)OpenFolder(verb=="folder"?folder:firefoxFolder);
+                return Json(new {ok=true});
+            }
+            else if(verb=="chrome" || verb=="edge" || verb=="firefox" || verb=="firefoxDashboard"){
+                string launchError=BrowserSetup.Launch(verb,test);
+                return Json(new {ok=launchError==null,error=launchError});
+            }
             else if(verb=="check"&&!test) ui.BeginInvoke((Action)(()=>Check(false)));
             else if(verb=="update"&&!test) ui.BeginInvoke((Action)Apply);
             else if(verb!="state")return Json(new{error="Unknown command"});
             var item=available;
-            return Json(new{version=version,folder=folder,status=status,error=error,latest=item==null?null:item.Version});
+            return Json(new{version=version,folder=folder,firefoxFolder=firefoxFolder,status=status,error=error,latest=item==null?null:item.Version});
         }
         async void Check(bool notify) {
             if(status=="checking"||status=="updating")return;

@@ -3,22 +3,83 @@
   if(!desktop)return;
   let app, timer, checking=false;
   const active=()=>Object.keys(s.slots).length+s.queue.length;
-  const extensionAddress=navigator.userAgent.includes('Edg/')?'edge://extensions':'chrome://extensions';
-  label('extensionPage',extensionAddress);
+  const browsers={
+    chrome:{name:'Chrome',address:'chrome://extensions/'},
+    edge:{name:'Edge',address:'edge://extensions/'},
+    firefox:{name:'Firefox',address:'about:debugging#/runtime/this-firefox'}
+  };
+  const current=/Firefox\//.test(navigator.userAgent)?'firefox':/Edg\//.test(navigator.userAgent)?'edge':'chrome';
+  let selected=current, expanded=false, selection=0;
   function showConnector(){
     const stale=connected && app && app.version!==desktop.version;
-    $('connection').hidden=!!connected&&!stale;
+    const optional=connected&&!stale;
+    $('browserSetup').hidden=!optional;
+    $('browserSetup').setAttribute('aria-expanded',String(expanded));
+    $('connection').hidden=optional&&!expanded;
     $('connectGuide').hidden=!!stale;
     $('reloadBridge').hidden=!stale;
-    label('connectionName',stale?'Refresh your connector':desktop.wasLinked?'Reconnect to Trade':'Connect PoE 2 Trade');
+    label('connectionName',stale?'Refresh your connector':optional?'Browser setup':desktop.wasLinked?'Reconnect to Trade':'Connect PoE 2 Trade');
     label('connectionText',stale?'Stop all searches, refresh the connector and reload Trade pages to finish updating.':
-      desktop.wasLinked?'Your browser connection was interrupted. Refresh this page.':'One-time setup in your signed-in browser enables live searches and imports. You can edit and save links now.');
+      optional?'Connected in this browser. Use the steps below to connect another browser.':
+      desktop.wasLinked?'Your browser connection was interrupted. Refresh this page.':'Use the browser where you sign in to Trade for live searches and imports.');
   }
-  window.addEventListener('noki:status',showConnector);
+  function showPath(){
+    const path=selected==='firefox'?(app?.firefoxFolder?app.firefoxFolder+'\\manifest.json':''):app?.folder||'';
+    $('connectorPath').title=$('connectorPath').value=path;
+    $('copyFolder').disabled=$('openFolder').disabled=!path;
+  }
+  function choose(key){
+    selected=key;
+    for(const [id,browser] of Object.entries(browsers)){
+      $('setup'+browser.name).setAttribute('aria-pressed',String(id===key));
+    }
+    const firefox=key==='firefox';
+    $('setupAddress').title=$('setupAddress').value=browsers[key].address;
+    $('firefoxGuide').hidden=$('firefoxNote').hidden=!firefox;
+    $('unpackedGuide').hidden=firefox;
+    label('setupTitle',firefox?'2  Load the Firefox add-on':'2  Load the connector folder');
+    label('setupHint',firefox?'Click Firefox to open setup. If needed, paste the address above into Firefox.':
+      'Click '+browsers[key].name+' to copy the address. Paste it into a new tab and press Enter.');
+    showPath();
+  }
+  async function copy(id){
+    const field=$(id);
+    try{
+      await navigator.clipboard.writeText(field.value);
+      return true;
+    }catch{
+      field.focus();
+      field.select();
+      return false;
+    }
+  }
+  async function setup(key,launch){
+    const seq=++selection;
+    choose(key);
+    const copied=await copy('setupAddress');
+    if(seq!==selection)return;
+    const name=browsers[key].name;
+    const hint=copied?'Address copied. Paste it into a new '+name+' tab and press Enter.':
+      'Copy the selected address with Ctrl+C and paste it into a new '+name+' tab.';
+    label('setupHint',hint);
+    if(!launch || (key===current&&key!=='firefox'))return;
+    try{
+      const result=await desktop.host(key==='firefox'&&current!==key?'firefoxDashboard':key);
+      if(seq!==selection)return;
+      if(!result.ok)label('setupHint',result.error||hint);
+      else if(key==='firefox')label('setupHint','If This Firefox didn’t open, paste the setup address into Firefox.');
+    }catch(err){if(seq===selection)label('setupHint',err.message+' '+hint);}
+  }
+  for(const [key,browser] of Object.entries(browsers)){
+    $('setup'+browser.name).onclick=()=>setup(key,true);
+  }
+  choose(current);
+  window.addEventListener('noki:status',()=>{expanded=false;showConnector();});
+  $('browserSetup').onclick=()=>{expanded=!expanded;showConnector();};
   $('connectAgain').onclick=()=>location.reload();
-  $('openFolder').onclick=()=>desktop.host('folder').catch(problem);
-  $('extensionPage').onclick=()=>navigator.clipboard.writeText(extensionAddress).then(()=>toast('Extensions address copied. Paste it into the address bar.')).catch(problem);
-  $('copyFolder').onclick=()=>navigator.clipboard.writeText($('connectorPath').value).then(()=>toast('Connector folder copied.')).catch(problem);
+  $('openFolder').onclick=()=>desktop.host(selected==='firefox'?'firefoxFolder':'folder').catch(problem);
+  $('extensionPage').onclick=()=>setup(selected,false);
+  $('copyFolder').onclick=async()=>toast(await copy('connectorPath')?'Connector path copied.':'Press Ctrl+C to copy the selected path.');
   $('reloadBridge').onclick=async()=>{
     try{
       if(active())throw Error('Use Stop all before refreshing the connector.');
@@ -40,7 +101,7 @@
   };
   function reflect(state){
     app=state;
-    $('connectorPath').value=app.folder;
+    showPath();
     $('version').hidden=false;
     label('version',app.latest?'Update '+app.latest:'v'+app.version);
     $('version').classList.toggle('available',!!app.latest);

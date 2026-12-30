@@ -1,13 +1,16 @@
 // Isolated content script. Page messages can only report bounded feed telemetry.
 (() => {
   'use strict';
+  const firefox = typeof browser !== 'undefined' && browser.runtime.getURL('').startsWith('moz-extension:');
+  const ext = firefox ? browser : chrome;
+  const docNonce = firefox ? crypto.randomUUID() : null;
   let managed = false, auth = '', address = '', host, send, back, note, reset, watch;
   const call = async request => {
-    const response = await chrome.runtime.sendMessage(request);
+    const response = await ext.runtime.sendMessage(docNonce ? {...request,docNonce} : request);
     if (!response?.ok) throw Error(response?.error || 'Reload this Trade page to reconnect.');
     return response.value;
   };
-  let activateBy=0, readyTimer, started=false, stopped=false, feed='waiting';
+  let activateBy=0, readyTimer, started=false, stopped=false, feed='waiting', requireNonce=false;
   function seekButton() {
     clearTimeout(readyTimer);
     if (!managed || started || stopped || !activateBy || Date.now()>=activateBy || feed!=='waiting') return;
@@ -37,7 +40,8 @@
   }
   function configure(cfg) {
     managed = cfg?.managed === true;
-    const {activateBy:deadline,...filter}=cfg||{};
+    const {activateBy:deadline,requireNonce:bound,...filter}=cfg||{};
+    if (bound) requireNonce=true;
     window.dispatchEvent(new CustomEvent('noktd:config',{detail:JSON.stringify(managed?filter:{managed:false})}));
     if (!managed) {clearTimeout(readyTimer);activateBy=0;}
     else if (deadline && !started && !stopped) {
@@ -47,8 +51,15 @@
     }
     display();
   }
-  chrome.runtime.onMessage.addListener((msg,sender,reply)=>{
-    if (msg?.type==='liveControl' && sender?.id===chrome.runtime.id) {reply(press(msg));return;}
+  ext.runtime.onMessage.addListener((msg,sender,reply)=>{
+    if (sender?.id !== ext.runtime.id || (msg?.docNonce != null && msg.docNonce !== docNonce)) return;
+    if (msg?.type==='liveControl') {
+      if (requireNonce && msg.docNonce !== docNonce) return;
+      const outcome = press(msg);
+      if (firefox) return Promise.resolve(outcome);
+      reply(outcome);
+      return;
+    }
     if (msg?.type === 'config') configure(msg.cfg);
   });
   window.addEventListener('noktd:feed', e=>{
@@ -101,7 +112,7 @@
     note.textContent = '';
   }
   function sync() {
-    if (!chrome.runtime?.id) {
+    if (!ext.runtime?.id) {
       clearInterval(watch);
       configure({managed:false});
       host?.remove();

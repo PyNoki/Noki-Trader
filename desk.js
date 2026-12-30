@@ -2,11 +2,14 @@
 const $ = id=>document.getElementById(id);
 const E=TradeEngine;
 const desktop=globalThis.NokiDesktop;
-let connected=Boolean(globalThis.chrome?.runtime?.id);
+const webext=globalThis.browser??globalThis.chrome;
+let connected=Boolean(webext?.runtime?.id);
 let deskWindow;
 const panel=connected && new URLSearchParams(location.search).get('panel')==='1';
 if(panel)document.body.classList.add('panelView');
 const paths={
+  refresh:'M4 10a8 8 0 1 1 1 7M4 4v6h6',
+  folder:'M3 6h7l2 2h9v12H3z',
   dock:'M3 4h18v16H3zM14 4v16',
   play:'M6 4v16l14-8z',stop:'M5 5h14v14H5z',pause:'M8 5v14m8-14v14',add:'M5 12h14M12 5v14',
   close:'M6 6l12 12M6 18L18 6',edit:'M4 16L16 4a2.8 2.8 0 0 1 4 4L8 20l-5 1zM14 6l4 4',
@@ -41,7 +44,7 @@ function problem(err) {
 async function call(cmd) {
   if(connected && desktop)return desktop.call(cmd);
   if(connected) {
-    const res=await chrome.runtime.sendMessage(panel?{...cmd,panelWindow:deskWindow}:cmd);
+    const res=await webext.runtime.sendMessage(panel?{...cmd,panelWindow:deskWindow}:cmd);
     if(!res?.ok) throw Error(res?.error || 'Reload the dashboard to reconnect.');
     return res.value;
   }
@@ -236,7 +239,8 @@ document.addEventListener('click',async e=>{
     switch(type){
       case 'dock':
         if(desktop)await desktop.call({type:'dock'});
-        else await chrome.sidePanel.open({windowId:deskWindow});
+        else if(webext.sidebarAction?.open)await webext.sidebarAction.open();
+        else await webext.sidePanel.open({windowId:deskWindow});
         return;
       case 'new':return await editor();
       case 'edit':return await editor(E.find(s,id));
@@ -263,9 +267,9 @@ document.addEventListener('click',async e=>{
 });
 async function init(){
   if(connected) {
-    deskWindow=(await chrome.windows.getCurrent()).id;
-    $('dock').hidden=panel||!chrome.sidePanel?.open;
-    chrome.runtime.onMessage.addListener(m=>{if(m?.type==='snapshot'){s=m.state;render();}});
+    deskWindow=(await webext.windows.getCurrent()).id;
+    $('dock').hidden=panel||!(webext.sidePanel?.open||webext.sidebarAction?.open);
+    webext.runtime.onMessage.addListener(m=>{if(m?.type==='snapshot'){s=m.state;render();}});
     s=(await call({type:'get'})).state;
   } else {
     $('local').hidden=!!desktop;

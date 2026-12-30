@@ -34,7 +34,7 @@ function storage() {
   };
 }
 
-function browser() {
+function browser({firefox = false, documentIds = true, grouping = true} = {}) {
   let now = start, id = 0, groupId = 0, timer = 0;
   const tabs = new Map(), groups = new Map(), messages = [], removed = [], clients = new Map();
   const timers = new Map(), alarms = new Map();
@@ -97,11 +97,11 @@ function browser() {
         }
         return key;
       },
-      async sendMessage(tabId, msg) {
-        messages.push({ tabId, ...structuredClone(msg) });
+      async sendMessage(tabId, msg, options) {
+        messages.push({ tabId, options: structuredClone(options), ...structuredClone(msg) });
         let result;
-        clients.get(tabId)?.emit(structuredClone(msg),{id:ext},value=>{result=value;});
-        return result;
+        const answer = clients.get(tabId)?.emit(structuredClone(msg),{id:ext},value=>{result=value;})[0];
+        return firefox ? answer : result;
       },
     },
     tabGroups: {
@@ -109,14 +109,25 @@ function browser() {
       async update(key, changes) { return Object.assign(groups.get(key), changes); },
     },
   };
+  if (firefox) {
+    chrome.runtime.getURL = path => 'moz-extension://6fbd5cb0-f391-4e46-82d2-fa32b449e555/' + path;
+    delete chrome.storage.local.setAccessLevel;
+    chrome.sidebarAction = { opens: 0, async open() { this.opens++; } };
+    if (!grouping) { delete chrome.tabs.group; delete chrome.tabGroups; }
+  }
   const context = vm.createContext({
-    ...web, chrome, console: { warn() {} },
+    ...web, ...(firefox ? {browser:chrome} : {chrome}), console: { warn() {} },
     fetch: async url => { assert.equal(url,chrome.runtime.getURL('noki-install.json'));return {json:async()=>({proof:'a'.repeat(64)})}; },
     Date: class extends Date { static now() { return now; } },
     setTimeout(fn, ms) { timers.set(++timer, { time: now + ms, fn }); return timer; },
     clearTimeout(key) { timers.delete(key); },
     importScripts(...names) { for (const name of names) vm.runInContext(files(name), context, { filename: name }); },
   });
+  if (firefox) {
+    // An event page loads the manifest's scripts in sequence, without importScripts.
+    delete context.importScripts;
+    for (const name of ['links.js','engine.js','backup.js']) vm.runInContext(files(name),context,{filename:name});
+  }
   vm.runInContext(files('worker.js'), context, { filename: 'worker.js' });
   chrome.runtime.onInstalled.emit();
   async function advance(ms) {
@@ -128,8 +139,10 @@ function browser() {
   }
   function request(tab, message, overrides = {}) {
     return new Promise(resolve => {
-      const sender = { id: ext, frameId: 0, tab: { ...tab }, url: tab.url, documentId: 'doc-' + tab.id, ...overrides };
+      const sender = { id: ext, frameId: 0, tab: { ...tab }, url: tab.url,
+        ...(documentIds ? {documentId:'doc-' + tab.id} : {}), ...overrides };
       const [async] = chrome.runtime.onMessage.emit(structuredClone(message), sender, res => resolve(structuredClone(res)));
+      if (firefox && async) return resolve(async.then(value=>structuredClone(value)));
       if (!async) resolve(undefined);
     });
   }
@@ -155,9 +168,10 @@ function browser() {
     window.addEventListener('noktd:config', e => cfgs.push(JSON.parse(e.detail)));
     const onMessage = event();
     clients.set(tab.id, onMessage);
+    const runtime = { id: ext, onMessage, getURL: chrome.runtime.getURL, sendMessage: msg => request(tab, msg) };
     const client = vm.createContext({
       ...web, CustomEvent, window, document, location: new URL(tab.url), Date: class extends Date {static now(){return now;}},
-      chrome: { runtime: { id: ext, onMessage, sendMessage: msg => request(tab, msg) } },
+      [firefox ? 'browser' : 'chrome']: { runtime },
       setInterval() {}, clearInterval() {},
       setTimeout(fn, ms) { timers.set(++timer,{time:now+ms,fn});return timer; },
       clearTimeout(key) { timers.delete(key); },
@@ -238,7 +252,7 @@ test('import canonicalizes equivalent tabs, skips non-search pages and refuses a
 });
 
 async function prepare(b, count = 3) {
-  const dash = b.addTab(home, 22, true), ids = [];
+  const dash = b.addTab(b.chrome.runtime.getURL('dashboard.html'), 22, true), ids = [];
   for (let i = 1; i <= count; i++) {
     const { id } = await b.call(dash, { type: 'save', url: prefix + 'search' + i });
     ids.push(id);
@@ -517,4 +531,163 @@ test('only a matching local desktop document and the current host proof grant a 
   await accepted.send({id:4,cmd:{type:'stopAll'}});
   assert.match(accepted.answers.at(-1).error,/Reconnect/);
   assert.equal(b.searches().length,1);
+});
+
+function liveButton() {
+  return {
+    innerText:'Activate Live Search', clicks:0, isConnected:true,
+    matches:()=>true, closest:()=>null, querySelector:()=>null,
+    getClientRects:()=>[{width:120,height:35}], getAttribute:()=>null,
+    click() {this.clicks++; this.innerText = this.clicks % 2 ? 'Stop Live Search' : 'Activate Live Search';},
+  };
+}
+
+test('Firefox event page uses native promises, sidebar, groups, document IDs and rate headers', async () => {
+  const b = browser({firefox:true});
+  const {dash,first,ids} = await prepare(b,2);
+  assert.match(dash.url,/^moz-extension:/);
+  await Promise.all(b.chrome.action.onClicked.emit(dash));
+  assert.equal(b.chrome.sidebarAction.opens,1);
+  const panel = {url:dash.url+'?panel=1'};
+  const state = await b.call(panel,{type:'get',panelWindow:22},{tab:undefined,frameId:undefined});
+  assert.equal(state.state.presets.length,2);
+  assert.equal(await b.request(panel,{type:'get'},{tab:undefined}),undefined);
+  const button = liveButton();
+  const page = await b.bridge(first,button);
+  await b.advance(260);
+  assert.equal((await b.state(dash)).slots[ids[0]].status,'connecting');
+  assert.equal(button.clicks,1);
+  const control = b.messages.find(m=>m.type==='liveControl');
+  assert.deepEqual(control.options,{documentId:'doc-'+first.id});
+  assert.equal(control.docNonce,undefined);
+  await page.report({status:'live',passed:2});
+  b.chrome.webRequest.onHeadersReceived.emit({
+    tabId:first.id,statusCode:429,responseHeaders:[{name:'retry-after',value:'25'}],
+  });
+  const held = await b.state(dash);
+  assert.equal(held.limited,true);
+  assert.equal(held.retryAt,start+260+25000);
+  assert.equal(held.slots[ids[0]].passed,2);
+  await b.advance(26000);
+  assert.equal(b.searches().length,1);
+  assert.equal(b.groups.get(first.groupId).collapsed,true);
+  await b.call(dash,{type:'stopAll'});
+  assert.equal(button.clicks,2);
+});
+
+test('Firefox missing documentId uses a private top-frame nonce for readiness, controls and feed', async () => {
+  const b = browser({firefox:true,documentIds:false});
+  const {dash,first,ids} = await prepare(b,1);
+  assert.equal((await b.call(first,{type:'hello'})).managed,false);
+  const button = liveButton();
+  const view = await b.bridge(first,button);
+  const nonce = randomUUID();
+  for (const docNonce of [undefined,nonce]) {
+    await b.call(first,{type:'controlReady',docNonce});
+    await b.call(first,{type:'feed',report:{status:'live',passed:42},docNonce});
+    await b.call(first,{type:'session',auth:'signedOut',docNonce});
+  }
+  assert.equal((await b.state(dash)).slots[ids[0]].passed,0);
+  assert.equal(button.clicks,0);
+  await b.advance(260);
+  const control = b.messages.find(m=>m.type==='liveControl');
+  assert.equal(button.clicks,1);
+  assert.deepEqual(control.options,{frameId:0});
+  assert.match(control.docNonce,/^[a-f0-9-]{36}$/);
+  assert.notEqual(control.docNonce,nonce);
+  assert(!JSON.stringify(view.cfgs).includes(control.docNonce));
+  assert(!JSON.stringify(await b.state(dash)).includes(control.docNonce));
+  await b.chrome.tabs.sendMessage(first.id,{...control,target:false,docNonce:undefined},{frameId:0});
+  await b.chrome.tabs.sendMessage(first.id,{...control,target:false,docNonce:nonce},{frameId:0});
+  assert.equal(button.clicks,1);
+  await view.report({status:'live',passed:3});
+  assert.equal((await b.state(dash)).slots[ids[0]].passed,3);
+  await b.call(dash,{type:'stopAll'});
+  assert.equal(button.clicks,2);
+  assert.equal(b.messages.at(-1).docNonce,control.docNonce);
+});
+
+test('Firefox document replacement cannot reuse a pending authorization or stale feed', async () => {
+  const b = browser({firefox:true,documentIds:false});
+  const {dash,first,ids} = await prepare(b,1);
+  const old = liveButton(), replacement = liveButton();
+  const oldPage = await b.bridge(first,old);
+  const newPage = await b.bridge(first,replacement);
+  await b.advance(350);
+  await oldPage.report({status:'live',passed:99});
+  assert.equal((await b.state(dash)).slots[ids[0]].passed,0);
+  assert.equal(old.clicks + replacement.clicks,0);
+  await newPage.report({status:'live',passed:2});
+  assert.equal((await b.state(dash)).slots[ids[0]].passed,2);
+});
+
+test('Firefox without group APIs still opens ordinary managed tabs in the dashboard window', async () => {
+  const b = browser({firefox:true,grouping:false});
+  const url = b.chrome.runtime.getURL('dashboard.html');
+  const panel = {url:url+'?panel=1'};
+  const call = command => b.call(panel,{...command,panelWindow:93},{tab:undefined,frameId:undefined});
+  const {id} = await call({type:'save',url:prefix+'ungrouped'});
+  await call({type:'start',id});
+  const {state} = await call({type:'get'});
+  assert.equal(state.group,null);
+  const t = b.tabs.get(state.slots[id].tab);
+  assert.equal(t.windowId,93);
+  assert.equal(t.active,false);
+  await call({type:'stopAll'});
+  assert.deepEqual(b.removed,[t.id]);
+});
+
+test('Firefox localhost connector authenticates with the proof, binds dock to its document and handles disconnects', async () => {
+  const b = browser({firefox:true,documentIds:false});
+  const tab = b.addTab('http://127.0.0.1:47853/',22,true);
+  const window = new EventTarget(), answers = [], handshakes = [], retries = [];
+  window.addEventListener('noki:answer',e=>answers.push(JSON.parse(e.detail)));
+  const send = msg=>window.dispatchEvent(new CustomEvent('noki:request',{detail:JSON.stringify(msg)}));
+  let port;
+  const runtime = {
+    id:ext, getURL:b.chrome.runtime.getURL, getManifest:b.chrome.runtime.getManifest,
+    sendMessage:msg=>b.request(tab,msg),
+    connect({name}) {
+      const channel = {onMessage:event(),onDisconnect:event(),
+        postMessage(msg){handshakes.push(msg);port.onMessage.emit(msg);}};
+      port={name,sender:{tab,url:tab.url,frameId:0,id:ext},onMessage:event(),onDisconnect:event(),
+        postMessage:msg=>channel.onMessage.emit(msg),
+        disconnect(){this.onDisconnect.emit();channel.onDisconnect.emit();}};
+      b.chrome.runtime.onConnect.emit(port);
+      return channel;
+    }
+  };
+  const client = vm.createContext({
+    ...web, window, top:window, CustomEvent, browser:{runtime}, location:new URL(tab.url),
+    setTimeout:fn=>retries.push(fn),
+    fetch:async (url,opts)=>{
+      assert.equal(url,tab.url+'api/proof');
+      assert.equal(opts.credentials,'omit');
+      assert.equal(opts.redirect,'error');
+      return {ok:true,json:async()=>({proof:'a'.repeat(64)})};
+    }
+  });
+  vm.runInContext(files('localhost-bridge.js'),client);
+  send({type:'connect'});
+  await settle();
+  assert.equal(answers[0].type,'ready');
+  assert.equal(handshakes.length,1);
+  assert.equal(await b.request(tab,{type:'openDock',docNonce:randomUUID()}),undefined);
+  assert.equal(b.chrome.sidebarAction.opens,0);
+  send({id:1,cmd:{type:'dock'}});
+  await settle();
+  assert.equal(b.chrome.sidebarAction.opens,1);
+  assert.deepEqual(answers.at(-1),{id:1});
+  b.chrome.sidebarAction.open=()=>{throw Error('User gesture required');};
+  send({id:3,cmd:{type:'dock'}});
+  await settle();
+  assert.match(answers.at(-1).error,/Firefox toolbar/);
+  send({id:2,cmd:{type:'get'}});
+  await settle();
+  assert.deepEqual(answers.at(-1).value.state.presets,[]);
+  assert(!JSON.stringify(answers).includes(handshakes[0].docNonce));
+  port.disconnect();
+  assert.equal(answers.at(-1).type,'disconnected');
+  assert.equal(retries.length,1);
+  assert.equal(await b.request(tab,{type:'openDock',docNonce:handshakes[0].docNonce}),undefined);
 });
