@@ -1,0 +1,234 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { gzipSync } = require('node:zlib');
+require('../links.js');
+require('../engine.js');
+const { blank, command, gate, report, find, config, holdRate, retryMs } = globalThis.TradeEngine;
+
+// Simulate the worker's serialized calls, a clock and tab lifecycle without Chrome.
+async function fixture(count, delay = 0) {
+  const s = blank(), opened = [], closed = [], ids = [];
+  let clock = Date.UTC(2026, 11, 29);
+  const advance = ms => { clock += ms; };
+  const adapter = {
+    now: () => clock,
+    async open(p) {
+      opened.push({ id: p.id, url: p.liveUrl, start: clock });
+      advance(delay);
+      return { id: opened.length, groupId: 51 };
+    },
+    async close(slot, p) { closed.push({ id: p.id, tab: slot.tab }); },
+  };
+  const send = (type, props = {}) => command(s, { type, ...props }, adapter);
+  const update = (id, status, fields = {}) => report(s, id, { status, ...fields }, clock);
+  for (let i = 0; i < count; i++) {
+    const data = { type: 'Shield ' + i, status: { option: 'securable' }, stats: [] };
+    const url = 'https://pathofexile2.com/trade/search/poe2/Standard/' +
+      gzipSync(JSON.stringify(data)).toString('base64url');
+    ids.push((await send('save', { url })).id);
+  }
+  return { s, ids, opened, closed, adapter, advance, send, update };
+}
+
+test('starts in FIFO order at least five seconds after each completion and never catches up in a burst', async () => {
+  const { s, ids, send, adapter, advance, opened } = await fixture(4, 1250);
+  s.auth = 'signedIn';
+  await send('startAll');
+  assert.equal(s.nextAt, opened[0].start + 6250);
+  advance(4999);
+  await send('tick');
+  assert.equal(opened.length, 1);
+  advance(1);
+  await send('tick');
+  assert.equal(opened[1].start - opened[0].start, 6250);
+  advance(3600000);
+  await send('tick');
+  await send('tick');
+  assert.equal(opened.length, 3);
+  assert.equal(s.nextAt, adapter.now() + 5000);
+  advance(5000);
+  await send('tick');
+  assert.deepEqual(opened.map(t => t.id), ids);
+  assert.equal(gate(s), '');
+});
+
+test('deduplicates active and queued presets, enforces cap and releases exactly one slot', async () => {
+  const { s, ids, send, advance, opened, closed } = await fixture(4);
+  s.auth = 'signedIn';
+  await send('settings', { ...s.settings, cap: 2 });
+  await send('startAll');
+  await send('startAll');
+  await send('start', { id: ids[1] });
+  assert.deepEqual(s.queue, ids.slice(1));
+  advance(5000);
+  await send('tick');
+  assert.equal(gate(s), 'cap');
+  advance(50000);
+  await send('tick');
+  assert.equal(opened.length, 2);
+  await send('stop', { id: ids[0] });
+  assert.deepEqual(closed, [{ id: ids[0], tab: 1 }]);
+  assert.deepEqual(Object.keys(s.slots), ids.slice(1, 3));
+  assert.deepEqual(s.queue, [ids[3]]);
+  await send('stop', { id: ids[3] });
+  assert.deepEqual(s.queue, []);
+  await send('stopAll');
+  assert.equal(closed.length, 3);
+  assert.deepEqual(s.slots, {});
+  assert.equal(s.group, null);
+  assert.equal(s.presets.length, 4);
+});
+
+test('unknown login permits a single verification page and a signed-out report holds the queue', async () => {
+  const { s, ids, send, advance, opened, closed, update } = await fixture(3);
+  await send('startAll');
+  assert.equal(gate(s), 'verify');
+  advance(5000);
+  await send('tick');
+  assert.equal(opened.length, 1);
+  update(ids[0], 'signedOut');
+  assert.equal(gate(s), 'login');
+  advance(60000);
+  await send('tick');
+  assert.equal(opened.length, 1);
+  await send('resume');
+  assert.deepEqual(closed, [{ id: ids[0], tab: 1 }]);
+  assert.equal(gate(s), 'verify');
+  assert.equal(opened.length, 2);
+  assert.ok(s.queue.includes(ids[0]));
+  update(opened[1].id, 'live');
+  assert.equal(gate(s), 'ready');
+});
+
+test('a late live heartbeat from a different tab cannot clear a sign-in hold', async () => {
+  const { s, ids, send, advance, opened, update } = await fixture(3);
+  await send('startAll');
+  update(ids[0], 'live');
+  advance(5000);
+  await send('tick');
+  update(ids[1], 'signedOut');
+  update(ids[0], 'live', { passed: 1 });
+  assert.equal(gate(s), 'login');
+  advance(10000);
+  await send('tick');
+  assert.equal(opened.length, 2);
+  assert.deepEqual(s.queue, [ids[2]]);
+});
+
+test('429 honors Retry-After, suppresses starts after expiry and needs explicit resume', async () => {
+  const { s, ids, send, adapter, advance, opened, update, closed } = await fixture(3);
+  await send('startAll');
+  const now = adapter.now();
+  assert.equal(retryMs('12.5', now), 12500);
+  assert.equal(retryMs(new Date(now + 90000).toUTCString(), now), 90000);
+  assert.equal(retryMs('invalid', now), 0);
+  assert.equal(retryMs(new Date(now - 1000).toUTCString(), now), 0);
+  holdRate(s, 90000, now);
+  update(ids[0], 'limited', { reason: '429' });
+  holdRate(s, 2000, now + 100);
+  assert.equal(s.retryAt, now + 90000);
+  assert.equal(gate(s), 'rate');
+  assert.equal(config(s).until, Number.MAX_SAFE_INTEGER);
+  advance(89999);
+  await assert.rejects(send('resume'), /cooldown/);
+  assert.deepEqual(closed, []);
+  advance(1);
+  await send('tick');
+  assert.equal(opened.length, 1);
+  assert.equal(gate(s), 'rate');
+  await send('resume');
+  assert.equal(s.limited, false);
+  assert.equal(s.retryAt, 0);
+  assert.equal(closed.length, 1);
+  assert.equal(opened.length, 2);
+  assert.ok(s.queue.includes(ids[0]));
+  holdRate(s, 0, adapter.now());
+  assert.equal(s.retryAt, adapter.now() + 60000);
+});
+
+test('rename keeps the tab, repricing queues a restart, history preserves the original and prior links', async () => {
+  const { s, ids: [id], send, advance, opened, closed } = await fixture(1);
+  const original = find(s, id).url;
+  await send('start', { id });
+  const rename = await send('save', { id, url: original + '/live', name: '  Shields  ' });
+  assert.equal(rename.restart, false);
+  assert.equal(find(s, id).name, 'Shields');
+  assert.equal(closed.length, 0);
+  await assert.rejects(send('save', { id, url: original, price: { min: 3, max: 1 } }));
+  assert.equal(s.slots[id].tab, 1);
+  const edit = await send('save', { id, url: original, price: { max: 7, currency: 'divine' } });
+  assert.equal(edit.restart, true);
+  assert.deepEqual(closed, [{ id, tab: 1 }]);
+  assert.deepEqual(s.queue, [id]);
+  assert.equal(find(s, id).previousUrl, original);
+  const first = find(s, id).url;
+  assert.notEqual(first, original);
+  advance(5000);
+  await send('tick');
+  assert.equal(opened[1].url, first + '/live');
+  await send('save', { id, url: first, price: { max: 6, currency: 'divine' } });
+  assert.equal(find(s, id).originalUrl, original);
+  assert.equal(find(s, id).previousUrl, first);
+  assert.equal(find(s, id).price.max, 6);
+  await send('cancel');
+  advance(10000);
+  await send('tick');
+  assert.equal(opened.length, 2);
+});
+
+test('duplicate saves and invalid settings leave presets and settings intact', async () => {
+  const { s, ids: [id, second], send } = await fixture(2);
+  const original = structuredClone(s);
+  const url = find(s, id).liveUrl;
+  assert.deepEqual(await send('save', { url, dedupe: true }), { id, duplicate: true });
+  await assert.rejects(send('save', { id: second, url }), /Already saved/);
+  for (const cap of [0, 31, 1.5]) await assert.rejects(send('settings', { ...s.settings, cap }));
+  assert.deepEqual(s, original);
+});
+
+test('failed opening holds remaining work and counts toward the five-second gap', async () => {
+  const { s, adapter, ids, send, advance, opened } = await fixture(2);
+  const success = adapter.open;
+  adapter.open = async () => { advance(2200); throw Error('Tab unavailable'); };
+  await send('startAll');
+  assert.equal(gate(s), 'hold');
+  assert.equal(s.errors[ids[0]], 'Tab unavailable');
+  assert.equal(s.nextAt, adapter.now() + 5000);
+  adapter.open = success;
+  await send('resume');
+  assert.equal(opened.length, 0);
+  advance(5000);
+  await send('tick');
+  assert.equal(opened[0].id, ids[1]);
+});
+
+test('reports add only new activity, sanitize fields, bound history and ignore closed tabs', async () => {
+  const { s, ids: [id], send, adapter, advance, update } = await fixture(1);
+  await send('start', { id });
+  const now = adapter.now();
+  update(id, 'live', { passed: 3, skipped: 1, reason: 'spacing', lastAt: now + 50 });
+  assert.equal(s.slots[id].lastAt, now);
+  assert.equal(s.slots[id].skipped, 1);
+  assert.equal(s.slots[id].reason, 'spacing');
+  update(id, 'live', { passed: 3 });
+  advance(25);
+  update(id, 'unknown', { passed: 5, skipped: -1, reason: 'bad', until: Infinity });
+  assert.deepEqual(s.activity, [{ id, count: 2, time: now + 25 }, { id, count: 3, time: now }]);
+  assert.equal(s.slots[id].status, 'waiting');
+  assert.equal(s.slots[id].reason, '');
+  assert.equal(s.slots[id].skipped, 0);
+  assert.equal(s.slots[id].until, 0);
+  for (let n = 6; n <= 75; n++) { advance(1); update(id, 'live', { passed: n }); }
+  assert.equal(s.activity.length, 60);
+  assert.equal(s.activity[0].time, adapter.now());
+  assert.equal(s.activity.at(-1).time, adapter.now() - 59);
+  const history = structuredClone(s.activity);
+  await send('stop', { id });
+  update(id, 'limited', { passed: 200 });
+  assert.deepEqual(s.activity, history);
+  assert.equal(s.limited, false);
+  await send('delete', { id });
+  assert.deepEqual(s.activity, []);
+  assert.equal(find(s, id), undefined);
+});

@@ -1,0 +1,126 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { gzipSync, gunzipSync } = require('node:zlib');
+require('../links.js');
+const { route, parse, reprice, currencies } = globalThis.TradeLinks;
+
+const league = 'Conquerors of Wraeclast';
+const current = 'https://pathofexile2.com/trade/search/poe2/' + encodeURIComponent(league);
+const older = 'https://www.pathofexile.com/trade2/search/poe2/' + encodeURIComponent(league);
+const link = data => current + '/' + gzipSync(JSON.stringify(data)).toString('base64url');
+const q = data => older + '?q=' + encodeURIComponent(JSON.stringify(data));
+const unpack = url => JSON.parse(gunzipSync(Buffer.from(url.replace(/\/live$/, '').split('/').at(-1), 'base64url')));
+const item = {
+  name: "Belmund's Bane", type: 'Winged Dagger', status: { option: 'securable' },
+  stats: [{ type: 'and', filters: [{ id: 'explicit.stat_1', value: { min: 282 } }] }],
+  filters: {
+    type_filters: { filters: { rarity: { option: 'unique' } } },
+    trade_filters: { disabled: false, filters: {
+      indexed: { option: '1day' }, price: { option: 'divine', min: 0, max: 8 },
+    } },
+  },
+};
+
+test('normalizes official static and live routes, including opaque IDs', async () => {
+  const url = current + '/aBc12_3-X';
+  const expected = { url, liveUrl: url + '/live', league };
+  for (const input of [url, older + '/aBc12_3-X/live/', '  ' + url + '#fragment  ',
+    url.replace('pathofexile2.com/', 'www.pathofexile2.com/en/') + '/live']) {
+    assert.deepEqual(route(input), expected);
+  }
+  const descriptor = await parse(url);
+  assert.equal(descriptor.editable, false);
+  assert.deepEqual(descriptor.price, { min: null, max: null, currency: '' });
+  await assert.rejects(reprice(url, { max: 4 }), /short link/);
+});
+
+test('opens and reprices a real Greentusk share without changing its availability, base or stats', async () => {
+  const url = 'https://pathofexile2.com/trade/search/poe2/Conquerors%20of%20Wraeclast/H4sIAAAAAAAACjWMUQqAIBAFrxLv2xN4gQ7QZ_Sx1QaSraFrEeLdw6DfmWEKkpLmBFsQTnVBYEEXOU-zZ1QDoYNh0Udm0Zx2GOhzNjSQLJopPt1wh7jCfK8EO5Y_IWl4c145NjHVqb6SyHlTcwAAAA';
+  const info = await parse(url);
+  assert.equal(info.title, 'Greentusk');
+  assert.equal(info.liveUrl, url + '/live');
+  assert.equal(info.editable, true);
+  assert.deepEqual(info.price, { min: null, max: null, currency: '' });
+  const edited = await reprice(url, { max: 2.5, currency: 'divine' });
+  assert.deepEqual(unpack(edited), {
+    status: { option: 'available' }, name: 'Greentusk', type: 'Sanctuary Sword',
+    stats: [{ type: 'and', filters: [] }],
+    filters: { trade_filters: { filters: { price: { max: 2.5, option: 'divine' } } } },
+  });
+  const cleared = await reprice(edited, { min: '', max: '', currency: '' });
+  assert.deepEqual(unpack(cleared), unpack(url));
+});
+
+test('edits a live share link locally without changing unrelated query settings', async () => {
+  const url = link(item);
+  const info = await parse(url + '/live');
+  assert.equal(info.title, item.name);
+  assert.equal(info.url, url);
+  assert.equal(info.editable, true);
+  assert.deepEqual(info.price, { min: 0, max: 8, currency: 'divine' });
+  const output = await reprice(info.liveUrl, { min: '', max: '7.25', currency: 'exalted' });
+  const expected = structuredClone(item);
+  expected.filters.trade_filters.filters.price = { option: 'exalted', max: 7.25 };
+  assert.deepEqual(unpack(output), expected);
+  assert.deepEqual((await parse(output)).price, { min: null, max: 7.25, currency: 'exalted' });
+  const cleared = await reprice(output, { min: null, max: ' ', currency: '' });
+  delete expected.filters.trade_filters.filters.price;
+  assert.deepEqual(unpack(cleared), expected);
+});
+
+test('legacy ?q= preserves static sort and produces a valid synchronous gzip live route', async () => {
+  const body = { query: { type: { option: 'Épée 雪' }, stats: [] }, sort: { price: 'desc' } };
+  const legacy = q(body);
+  const { liveUrl } = route(legacy);
+  assert.match(liveUrl, /\/H4sI[A-Za-z0-9_-]+\/live$/);
+  assert.deepEqual(unpack(liveUrl), body.query);
+  assert.equal((await parse(liveUrl)).title, body.query.type.option);
+  const result = await reprice(legacy, { min: 1, max: 3.5, currency: 'chaos' });
+  assert.deepEqual(JSON.parse(new URL(result).searchParams.get('q')).sort, body.sort);
+  const info = await parse(result);
+  assert.equal(info.liveUrl, route(result).liveUrl);
+  assert.deepEqual(unpack(info.liveUrl).filters.trade_filters.filters.price, { min: 1, max: 3.5, option: 'chaos' });
+  const raw = await parse(q(body.query));
+  assert.deepEqual(unpack(raw.liveUrl), body.query);
+});
+
+test('adds missing filters, preserves omitted values, clears all bounds and handles custom currencies', async () => {
+  const query = { term: 'Rare shield', stats: [] };
+  let output = await reprice(link(query), { min: 2, max: 4, currency: 'custom-orb' });
+  output = await reprice(output, { max: 5 });
+  assert.deepEqual((await parse(output)).price, { min: 2, max: 5, currency: 'custom-orb' });
+  output = await reprice(output, { min: '', max: null, currency: '' });
+  assert.deepEqual(unpack(output), query);
+  const only = await reprice(link({ filters: {} }), { max: 1 });
+  const cleared = await reprice(only, { max: '' });
+  assert.deepEqual((await parse(cleared)).price, { min: null, max: null, currency: '' });
+  assert.ok(['', 'divine', 'exalted', 'chaos'].every(id => currencies.some(c => c.id === id && c.label)));
+});
+
+test('rejects malformed bounds, ranges and currency IDs', async () => {
+  const input = link(item);
+  for (const edits of [{ max: -1 }, { min: '12' }, { min: Infinity }, { min: [] }, { min: NaN },
+    { max: '0x10' }, { max: '3 div' }, { currency: 'js:html' }, { currency: {} }]) {
+    await assert.rejects(reprice(input, edits));
+  }
+});
+
+test('rejects fake origins, redirects, malformed routes, dangerous object keys and oversized payloads', async () => {
+  for (const input of [null, 'javascript:alert(1)', current, current + '/live',
+    current.replace('https:', 'http:') + '/x', current.replace('https://', 'https://you:secret@') + '/x',
+    current.replace('.com/', '.com.example/') + '/x', current.replace('.com/', '.com:8000/') + '/x',
+    current.replace('/trade/', '/trade2/') + '/x', current.replace('/poe2/', '/poe1/') + '/x',
+    current + '/x/other', current + '/x%2fy', current + '/%2e%2e/abc', current + '/%zz',
+    older + '?q=bad', q({ status: {} }) + '&q=another', q({ filters: [] }),
+    q({ name: 'x', nested: { ['__proto__']: {} } }), current + '/' + 'a'.repeat(200000)]) {
+    assert.throws(() => route(input));
+  }
+  let nested = {};
+  for (let i = 0; i < 50; i++) nested = { next: nested };
+  for (const input of [link({ stats: [], constructor: 'unsafe' }), link({ stats: [], nested }),
+    link({ name: 'x'.repeat(300000) }), link({ filters: { trade_filters: { filters: { price: [] } } } }),
+    current + '/H4sI' + 'A'.repeat(100)]) {
+    await assert.rejects(parse(input));
+  }
+});

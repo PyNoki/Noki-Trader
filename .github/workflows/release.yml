@@ -1,0 +1,80 @@
+name: Release Noki Trader
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    concurrency: noki-trader-release
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Check release tag and update channel
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw -LiteralPath manifest.json | ConvertFrom-Json).version
+          $channel = (Get-Content -Raw -LiteralPath channel.json | ConvertFrom-Json).repository
+          if ($channel -ne 'PyNoki/Noki-Trader' -or $channel -ne $env:GITHUB_REPOSITORY) {
+            throw 'Release repository does not match channel.json.'
+          }
+          if ($version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid manifest version.' }
+          $tag = "v$version"
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            if ($env:GITHUB_REF_NAME -cne $tag) { throw "Expected tag $tag." }
+          } elseif (git tag --list $tag) {
+            throw "Tag $tag already exists. Increase the manifest version before publishing."
+          }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run offline browser and worker tests
+        run: node --test "tests/*.test.cjs"
+
+      - name: Compile the Windows app and run the desktop tests
+        shell: powershell
+        run: |
+          foreach ($testFile in 'desktop/ReleaseTests.cs','desktop/LoopbackTests.cs') {
+            if (-not (Test-Path -LiteralPath $testFile -PathType Leaf)) { throw "Missing $testFile" }
+          }
+          .\desktop\Build.ps1 -Test
+
+      - name: Verify embedded payload and write the SHA-256 checksum
+        shell: pwsh
+        run: |
+          $exe = (Get-Item -LiteralPath 'dist/NokiTrader.exe').FullName
+          $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe))
+          $resource = $assembly.GetManifestResourceStream('payload.zip')
+          if (-not $resource) { throw 'Missing embedded payload.' }
+          $payload = [IO.Compression.ZipArchive]::new($resource)
+          try {
+            foreach ($file in 'manifest.json','channel.json','dashboard.html','desktop-client.js','desktop-panel.js','localhost-bridge.js') {
+              $entry = $payload.GetEntry($file)
+              if (-not $entry -or $entry.Length -eq 0) { throw "Missing embedded $file" }
+            }
+          } finally {
+            $payload.Dispose()
+          }
+          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+          "$digest  NokiTrader.exe" | Set-Content -LiteralPath 'dist/SHA256SUMS.txt' -Encoding ascii
+
+      - name: Publish Noki Trader
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $source = @('--verify-tag')
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $source = @('--target', $env:GITHUB_SHA) }
+          gh release create $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY @source --generate-notes --latest --title "Noki Trader $env:RELEASE_TAG" dist/NokiTrader.exe dist/SHA256SUMS.txt

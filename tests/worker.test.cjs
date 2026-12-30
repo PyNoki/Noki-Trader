@@ -1,0 +1,520 @@
+'use strict';
+// Offline integration of the actual MV3 worker, link parser, engine and content bridge.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const vm = require('node:vm');
+const { gzipSync } = require('node:zlib');
+const { randomUUID } = require('node:crypto');
+
+const files = name => readFileSync(join(__dirname, '..', name), 'utf8');
+const ext = 'abcdefghijklmnopabcdefghijklmnop';
+const home = 'chrome-extension://' + ext + '/dashboard.html';
+const prefix = 'https://pathofexile2.com/trade/search/poe2/Example/';
+const start = 1900000000000;
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const web = { URL, URLSearchParams, Blob, TextEncoder, TextDecoder, CompressionStream,
+  DecompressionStream, btoa, atob, structuredClone, crypto: { randomUUID } };
+
+function event() {
+  const listeners = [];
+  return {
+    addListener(fn) { listeners.push(fn); },
+    emit(...args) { return listeners.map(fn => fn(...args)); },
+  };
+}
+
+function storage() {
+  const data = {};
+  return {
+    data, async setAccessLevel() {},
+    async get(key) { return { [key]: structuredClone(data[key]) }; },
+    async set(values) { Object.assign(data, structuredClone(values)); },
+  };
+}
+
+function browser() {
+  let now = start, id = 0, groupId = 0, timer = 0;
+  const tabs = new Map(), groups = new Map(), messages = [], removed = [], clients = new Map();
+  const timers = new Map(), alarms = new Map();
+  const addTab = (url, windowId = 7, active = false) => {
+    const tab = { id: ++id, windowId, url, active, groupId: -1 };
+    tabs.set(tab.id, tab);
+    return tab;
+  };
+  const one = tabId => {
+    const t = tabs.get(tabId);
+    if (!t) throw Error('Unknown tab');
+    return t;
+  };
+  const chrome = {
+    runtime: {
+      id: ext, onMessage: event(), onInstalled: event(), onConnect: event(),
+      getURL: path => 'chrome-extension://' + ext + '/' + path,
+      getManifest: () => JSON.parse(files('manifest.json')),
+      async sendMessage() {},
+    },
+    action: { onClicked: event(), setBadgeText() {}, setBadgeBackgroundColor() {} },
+    storage: { local: storage(), session: storage() },
+    alarms: {
+      onAlarm: event(),
+      create(name, cfg) { alarms.set(name, cfg); },
+      clear(name) { alarms.delete(name); },
+    },
+    webRequest: { onHeadersReceived: event() },
+    tabs: {
+      onActivated: event(), onRemoved: event(), onUpdated: event(),
+      async query(filter = {}) {
+        return structuredClone([...tabs.values()].filter(t =>
+          (filter.windowId == null || filter.windowId === t.windowId) &&
+          (filter.groupId == null || filter.groupId === t.groupId) &&
+          (!filter.url || [filter.url].flat().some(s => t.url.startsWith(s.replace(/\*$/, ''))))));
+      },
+      async get(tabId) { return structuredClone(one(tabId)); },
+      async create(opts) { return { ...addTab(opts.url, opts.windowId, opts.active !== false) }; },
+      async update(tabId, changes) {
+        const tab = one(tabId);
+        if (changes.active) for (const other of tabs.values()) {
+          if (other.windowId === tab.windowId) other.active = false;
+        }
+        return { ...Object.assign(tab, changes) };
+      },
+      async remove(tabId) {
+        assert(Number.isInteger(tabId), 'must close only a specific managed tab');
+        one(tabId);
+        removed.push(tabId);
+        tabs.delete(tabId);
+        chrome.tabs.onRemoved.emit(tabId);
+      },
+      async group(opts) {
+        const key = opts.groupId ?? ++groupId;
+        if (opts.groupId == null) groups.set(key, { id: key, windowId: opts.createProperties.windowId });
+        for (const tabId of opts.tabIds) {
+          const tab = one(tabId);
+          assert.equal(tab.windowId, groups.get(key).windowId);
+          tab.groupId = key;
+        }
+        return key;
+      },
+      async sendMessage(tabId, msg) {
+        messages.push({ tabId, ...structuredClone(msg) });
+        let result;
+        clients.get(tabId)?.emit(structuredClone(msg),{id:ext},value=>{result=value;});
+        return result;
+      },
+    },
+    tabGroups: {
+      async get(key) { return { ...groups.get(key) }; },
+      async update(key, changes) { return Object.assign(groups.get(key), changes); },
+    },
+  };
+  const context = vm.createContext({
+    ...web, chrome, console: { warn() {} },
+    fetch: async url => { assert.equal(url,chrome.runtime.getURL('noki-install.json'));return {json:async()=>({proof:'a'.repeat(64)})}; },
+    Date: class extends Date { static now() { return now; } },
+    setTimeout(fn, ms) { timers.set(++timer, { time: now + ms, fn }); return timer; },
+    clearTimeout(key) { timers.delete(key); },
+    importScripts(...names) { for (const name of names) vm.runInContext(files(name), context, { filename: name }); },
+  });
+  vm.runInContext(files('worker.js'), context, { filename: 'worker.js' });
+  chrome.runtime.onInstalled.emit();
+  async function advance(ms) {
+    now += ms;
+    for (const [key, value] of [...timers]) {
+      if (value.time <= now && timers.delete(key)) value.fn();
+    }
+    await settle();
+  }
+  function request(tab, message, overrides = {}) {
+    return new Promise(resolve => {
+      const sender = { id: ext, frameId: 0, tab: { ...tab }, url: tab.url, documentId: 'doc-' + tab.id, ...overrides };
+      const [async] = chrome.runtime.onMessage.emit(structuredClone(message), sender, res => resolve(structuredClone(res)));
+      if (!async) resolve(undefined);
+    });
+  }
+  async function call(tab, message, overrides) {
+    const result = await request(tab, message, overrides);
+    assert.equal(result?.ok, true, result?.error || 'missing reply for ' + message.type);
+    return result.value;
+  }
+  const state = async tab => (await call(tab, { type: 'get' })).state;
+  const searches = () => [...tabs.values()].filter(t => t.groupId !== -1 && t.url.startsWith(prefix));
+
+  // Exercise the same trusted click handlers and isolated-world event bridge as the browser.
+  async function bridge(tab, control = null) {
+    const window = new EventTarget(), document = new EventTarget(), note = {}, cfgs = [];
+    const button = () => ({ addEventListener(name, fn) { this[name] = fn; } });
+    const send = button(), back = button();
+    const root = { querySelectorAll: () => [send, back], querySelector: () => note };
+    document.createElement = () => ({ style: {}, attachShadow: () => root });
+    document.documentElement = { append() {} };
+    document.querySelectorAll = selector => control && selector.startsWith('.livesearch-btn')?[control]:[];
+    document.defaultView = {getComputedStyle:()=>({})};
+    if (control) control.ownerDocument=document;
+    window.addEventListener('noktd:config', e => cfgs.push(JSON.parse(e.detail)));
+    const onMessage = event();
+    clients.set(tab.id, onMessage);
+    const client = vm.createContext({
+      ...web, CustomEvent, window, document, location: new URL(tab.url), Date: class extends Date {static now(){return now;}},
+      chrome: { runtime: { id: ext, onMessage, sendMessage: msg => request(tab, msg) } },
+      setInterval() {}, clearInterval() {},
+      setTimeout(fn, ms) { timers.set(++timer,{time:now+ms,fn});return timer; },
+      clearTimeout(key) { timers.delete(key); },
+    });
+    for (const name of ['links.js', 'session.js', 'live-control.js', 'bridge.js']) vm.runInContext(files(name), client, { filename: name });
+    await settle();
+    return {
+      send, back, note, cfgs,
+      async report(obj) {
+        window.dispatchEvent(new CustomEvent('noktd:feed', { detail: JSON.stringify(obj) }));
+        await settle();
+      },
+    };
+  }
+
+  return { chrome, tabs, groups, messages, removed, alarms, addTab, request, call, state, searches, advance, bridge };
+}
+
+test('only this extension’s top frame can send commands, and page messages cannot act as dashboard', async () => {
+  const b = browser(), dash = b.addTab(home), origin = b.addTab(prefix + 'aaa');
+  for (const patch of [{ id: 'other-extension' }, { frameId: 2 }, { tab: null },
+    { url: 'https://pathofexile2.com.example.org/trade' }, { url: home + '.spoof' }]) {
+    assert.equal(await b.request(dash, { type: 'save', url: origin.url }, patch), undefined);
+  }
+  await b.request(origin, { type: 'save', url: origin.url });
+  assert.equal((await b.request(origin, { type: 'send', url: prefix + 'zzz' })).ok, false);
+  assert.deepEqual((await b.state(dash)).presets, []);
+  assert.equal(b.searches().length, 0);
+});
+
+test('bridge saves the real current search only on a trusted click and opens one dashboard in its own window', async () => {
+  const b = browser();
+  const query = { name: 'Greentusk', type: 'Sanctuary Sword', status: { option: 'available' } };
+  const t = b.addTab(prefix + gzipSync(JSON.stringify(query)).toString('base64url'), 42, true);
+  b.addTab(home, 88);
+  const view = await b.bridge(t);
+  assert.equal(view.cfgs.at(-1).managed, false);
+  assert.equal(view.send.hidden, false);
+  await view.send.click({ isTrusted: false });
+  assert.equal(b.chrome.storage.local.data.saved, undefined);
+  await view.send.click({ isTrusted: true });
+  assert.equal(view.note.textContent, 'Preset saved');
+  const [preset] = b.chrome.storage.local.data.saved.presets;
+  assert.equal(preset.name, query.name);
+  assert.equal(preset.url, t.url);
+  assert.equal(preset.liveUrl, t.url + '/live');
+  assert.equal(b.searches().length, 0);
+  await view.back.click({ isTrusted: true });
+  await settle();
+  const dash = [...b.tabs.values()].find(t => t.url === home && t.windowId === 42);
+  assert(dash);
+  b.chrome.action.onClicked.emit(t);
+  await settle();
+  assert.equal([...b.tabs.values()].filter(t => t.url === home).length, 2);
+  assert.equal((await b.state(dash)).presets.length, 1);
+  assert(!('slots' in b.chrome.storage.local.data.saved));
+});
+
+test('import canonicalizes equivalent tabs, skips non-search pages and refuses a duplicate live search', async () => {
+  const b = browser(), dash = b.addTab(home);
+  const first = b.addTab(prefix + 'alpha/live');
+  b.addTab('https://www.pathofexile.com/trade2/search/poe2/Example/alpha');
+  b.addTab(prefix + 'beta');
+  b.addTab(prefix + 'H4sIbad');
+  b.addTab('https://pathofexile2.com/trade/exchange/poe2/Example/abc');
+  b.addTab('https://example.org/');
+  const { added, existing } = await b.call(dash, { type: 'import' });
+  assert.equal(added, 2);
+  assert.equal(existing, 1);
+  assert.equal((await b.call(dash, { type: 'import' })).added, 0);
+  const id = (await b.state(dash)).presets.find(p => p.liveUrl === first.url).id;
+  await b.call(dash, { type: 'start', id });
+  const s = await b.state(dash);
+  assert.match(s.errors[id], /already open/i);
+  assert.equal(b.searches().length, 0);
+  assert(b.tabs.has(first.id));
+  assert.deepEqual(b.removed, []);
+});
+
+async function prepare(b, count = 3) {
+  const dash = b.addTab(home, 22, true), ids = [];
+  for (let i = 1; i <= count; i++) {
+    const { id } = await b.call(dash, { type: 'save', url: prefix + 'search' + i });
+    ids.push(id);
+  }
+  await b.call(dash, { type: 'startAll' });
+  assert.equal(b.searches().length, 1);
+  const [first] = b.searches();
+  return { dash, first, ids };
+}
+
+test('start waits for authentication, paces launches, reuses one collapsed group, and accepts only current feed reports', async () => {
+  const b = browser(), { dash, first, ids } = await prepare(b);
+  const view = await b.bridge(first);
+  assert.equal(view.cfgs.at(-1).managed, true);
+  await b.advance(20_000);
+  assert.equal(b.searches().length, 1);
+  await b.call(first, { type: 'feed', report: { status: 'live', passed: 70 } }, { documentId: 'stale' });
+  assert.equal((await b.state(dash)).slots[ids[0]].passed, 0);
+  await view.report({ status: 'live', passed: 5, skipped: 2, lastAt: start + 10000, unexpected: 'private' });
+  await b.advance(0);
+  const s = await b.state(dash);
+  assert.equal(s.auth, 'signedIn');
+  assert.equal(s.slots[ids[0]].status, 'live');
+  assert.equal(s.slots[ids[0]].passed, 5);
+  assert.equal(s.slots[ids[0]].skipped, 2);
+  assert.equal(s.activity[0].count, 5);
+  assert(!JSON.stringify(s).includes('private'));
+  assert.equal(b.searches().length, 2);
+  assert.equal(b.alarms.has('trade-start'), true);
+  const second=await b.bridge(b.searches()[1]);
+  await second.report({status:'live'});
+  await b.advance(4999);
+  assert.equal(b.searches().length, 2);
+  await b.advance(1);
+  assert.equal(b.searches().length, 3);
+  assert.equal(b.groups.size, 1);
+  const [group] = b.groups.values();
+  assert.equal(group.collapsed, true);
+  for (const tab of b.searches()) {
+    assert.equal(tab.windowId, dash.windowId);
+    assert.equal(tab.groupId, group.id);
+    assert.equal(tab.active, false);
+  }
+});
+
+test('HTTP 429 freezes managed tabs and queued launches until Retry-After and explicit resume', async () => {
+  const b = browser(), { dash, first } = await prepare(b, 2);
+  const view = await b.bridge(first);
+  await view.report({ status: 'live', passed: 1, lastAt: start });
+  b.chrome.webRequest.onHeadersReceived.emit({ tabId: first.id, statusCode: 429,
+    responseHeaders: [{ name: 'Retry-After', value: '37' }] });
+  const s = await b.state(dash);
+  assert.equal(s.limited, true);
+  assert.equal(s.retryAt, start + 37000);
+  assert.equal(view.cfgs.at(-1).until, Number.MAX_SAFE_INTEGER);
+  assert.equal(b.chrome.storage.local.data.saved.limited, true);
+  assert.equal((await b.request(dash, { type: 'resume' })).ok, false);
+  await b.advance(37001);
+  b.chrome.alarms.onAlarm.emit({ name: 'trade-start' });
+  assert.equal((await b.state(dash)).queue.length, 1);
+  assert.equal(b.searches().length, 1);
+  await b.call(dash, { type: 'resume' });
+  assert.equal(b.searches().length, 2);
+  assert.equal(view.cfgs.at(-1).until, 0);
+});
+
+test('a managed live-feed limit pauses the queue and replaces only the latched page on resume', async () => {
+  const b = browser(), { dash, first } = await prepare(b, 1);
+  const ordinary = b.addTab(prefix + 'other/live');
+  const view = await b.bridge(first);
+  await view.report({ status: 'limited', reason: '1013', skipped: 2 });
+  const s = await b.state(dash);
+  assert.equal(s.limited, true);
+  assert(s.retryAt > start);
+  await b.advance(s.retryAt - start + 1);
+  assert.deepEqual(b.removed, []);
+  await b.call(dash, { type: 'resume' });
+  assert.deepEqual(b.removed, [first.id]);
+  assert(b.tabs.has(ordinary.id));
+  assert.equal(b.searches().length, 1);
+  assert.equal(b.searches()[0].url, first.url);
+  assert.notEqual(b.searches()[0].id, first.id);
+});
+
+test('HTTP 401 affects the managed search only and signing back in leaves launches on hold', async () => {
+  const b = browser(), { dash, first, ids } = await prepare(b, 2);
+  const ordinary = b.addTab(prefix + 'other');
+  b.chrome.webRequest.onHeadersReceived.emit({ tabId: ordinary.id, statusCode: 401 });
+  assert.equal((await b.state(dash)).auth, 'unknown');
+  b.chrome.webRequest.onHeadersReceived.emit({ tabId: first.id, statusCode: 401 });
+  assert.equal((await b.state(dash)).slots[ids[0]].status, 'signedOut');
+  await b.call(ordinary, { type: 'session', auth: 'signedIn' });
+  await b.advance(30000);
+  const s = await b.state(dash);
+  assert.equal(s.auth, 'signedIn');
+  assert.equal(s.held, true);
+  assert.equal(b.searches().length, 1);
+  assert.equal(s.queue.length, 1);
+});
+
+test('stop only closes still-owned search tabs, never ordinary, unrelated or repurposed tabs', async () => {
+  const b = browser(), { dash, first } = await prepare(b, 3);
+  const view = await b.bridge(first);
+  await view.report({ status: 'live' });
+  await b.advance(5000);
+  const second=await b.bridge(b.searches()[1]);
+  await second.report({status:'live'});
+  await b.advance(5000);
+  const [, reused, navigated] = b.searches();
+  const unrelated = b.addTab('https://example.org/notes');
+  unrelated.groupId = first.groupId;
+  const ordinary = b.addTab(prefix + 'search1');
+  reused.url = 'https://example.org/mail';
+  navigated.url = prefix + 'different';
+  b.chrome.tabs.onUpdated.emit(navigated.id, { url: navigated.url }, navigated);
+  await b.call(dash, { type: 'stopAll' });
+  assert.deepEqual(b.removed, [first.id]);
+  for (const t of [dash, unrelated, ordinary, reused, navigated]) assert(b.tabs.has(t.id));
+  assert.deepEqual((await b.state(dash)).slots, {});
+});
+test('all twenty managed slots honor the cap, even with outside live Trade pages', async () => {
+  const b = browser(), dash=b.addTab(home,22,true);
+  const outside=b.addTab(prefix+'outside/live',22,false);
+  for (let i=0;i<30;i++) await b.call(dash,{type:'save',url:prefix+'preset'+i});
+  await b.call(dash,{type:'startAll'});
+  const first=await b.bridge(b.searches()[0]);
+  await first.report({status:'live'});
+  for (let i=0;i<25;i++) {
+    await b.advance(5000);
+    const view=await b.bridge(b.searches().at(-1));
+    await view.report({status:'live'});
+  }
+  let s=await b.state(dash);
+  assert.equal(b.searches().length,19);
+  assert.equal(s.external,1);
+  assert.equal(s.queue.length,11);
+  await b.chrome.tabs.remove(outside.id);
+  await b.state(dash);
+  await b.advance(5000);
+  s=await b.state(dash);
+  assert.equal(s.external,0);
+  assert.equal(b.searches().length,20);
+  assert.equal(s.queue.length,10);
+  await b.call(dash,{type:'stopAll'});
+  assert.equal(b.searches().length,0);
+});
+test('a redirect to the official login page preserves the queued search and leaves the login tab alone',async()=>{
+  const b=browser(),{dash,first,ids}=await prepare(b,2);
+  first.url='https://pathofexile2.com/login';
+  b.chrome.tabs.onUpdated.emit(first.id,{url:first.url},first);
+  const s=await b.state(dash);
+  assert.equal(s.auth,'signedOut');
+  assert.deepEqual(s.queue,ids);
+  assert.deepEqual(s.slots,{});
+  await b.call(dash,{type:'stopAll'});
+  assert.ok(b.tabs.has(first.id));
+});
+test('Trade pressure uses the longest matching header period and recovers at the deadline',async()=>{
+  const b=browser(),{dash,first}=await prepare(b,3);
+  const view=await b.bridge(first);
+  await view.report({status:'live'});
+  const headers = [
+    {name:'X-Rate-Limit-Rules',value:'ip, ACCOUNT'},
+    {name:'X-Rate-Limit-IP',value:'10:5:10,60:30:60'},
+    {name:'X-Rate-Limit-IP-State',value:'48:30:0,8:5:0'},
+    {name:'X-Rate-Limit-Account',value:'20:120:60'},
+    {name:'X-Rate-Limit-Account-State',value:'15:120:0,broken'}
+  ];
+  b.chrome.webRequest.onHeadersReceived.emit({tabId:first.id,statusCode:200,responseHeaders:headers});
+  const state=await b.state(dash);
+  assert.equal(state.pressureUntil,start+30000);
+  assert.equal(state.nextAt,start+30000);
+  assert.equal(view.cfgs.at(-1).until,start+30000);
+  assert.equal(state.limited,false);
+  await b.advance(29999);
+  assert.equal(b.searches().length,1);
+  await b.advance(1);
+  assert.equal(b.searches().length,2);
+  b.chrome.webRequest.onHeadersReceived.emit({tabId:first.id,statusCode:200,responseHeaders:[
+    ...headers,{name:'X-Rate-Limit-Account-State',value:'21:120:57'}]});
+  const held=await b.state(dash);
+  assert.equal(held.limited,true);
+  assert.equal(held.retryAt,start+87000);
+});
+test('slow control readiness delays the next start and a managed page is asked only once per targeted state',async()=>{
+  const b=browser(),{dash,first,ids}=await prepare(b,2);
+  await b.call(first,{type:'hello'});
+  await b.call(first,{type:'session',auth:'signedIn'});
+  const controls=[];
+  b.chrome.tabs.sendMessage=async (tabId,msg,opts)=>{
+    if(msg.type==='liveControl'){
+      controls.push([tabId,msg.target,opts.documentId]);
+      return 'clicked';
+    }
+  };
+  await b.advance(8100);
+  assert.equal(b.searches().length,1);
+  await b.call(first,{type:'controlReady'},{documentId:'wrong-document'});
+  assert.deepEqual(controls,[]);
+  await b.call(first,{type:'controlReady'});
+  await b.call(first,{type:'controlReady'});
+  assert.deepEqual(controls,[[first.id,true,'doc-'+first.id]]);
+  assert.equal((await b.state(dash)).slots[ids[0]].status,'connecting');
+  await b.advance(4999);
+  assert.equal(b.searches().length,1);
+  await b.advance(1);
+  assert.equal(b.searches().length,2);
+  await b.call(dash,{type:'stop',id:ids[0]});
+  assert.deepEqual(controls.at(-1),[first.id,false,'doc-'+first.id]);
+  assert.equal(controls.length,2);
+});
+test('refuses late, already active, signed-out, limited and navigated-away activation requests',async()=>{
+  for (const reason of ['late','live','out','limit','away']){
+    const b=browser(),{dash,first}=await prepare(b,1);
+    const v=await b.bridge(first);
+    if(reason==='late') await b.advance(20001);
+    if(reason==='live') await v.report({status:'live'});
+    if(reason==='out') await b.call(first,{type:'session',auth:'signedOut'});
+    if(reason==='limit') await v.report({status:'limited'});
+    if(reason==='away') first.url=prefix+'other';
+    await b.call(first,{type:'controlReady'});
+    await b.state(dash);
+    assert.equal(b.messages.filter(m=>m.type==='liveControl').length,0,reason);
+  }
+});
+test('a rendered Trade control receives exactly one Activate and one Stop through the isolated bridge',async()=>{
+  const b=browser(),{dash,first}=await prepare(b,1);
+  const clicks=[];
+  const button={
+    innerText:'Activate Live Search',isConnected:true,
+    matches:()=>true,closest:()=>null,querySelector:()=>null,
+    getClientRects:()=>[{width:156,height:25}],getAttribute:()=>null,
+    click(){
+      clicks.push(this.innerText);
+      this.innerText='Stop Live Search';
+    }
+  };
+  const page=await b.bridge(first,button);
+  await b.advance(260);
+  await b.state(dash);
+  assert.deepEqual(clicks,['Activate Live Search']);
+  await page.report({status:'live'});
+  await b.call(first,{type:'controlReady'});
+  await b.advance(20000);
+  assert.deepEqual(clicks,['Activate Live Search']);
+  await b.call(dash,{type:'stopAll'});
+  assert.deepEqual(clicks,['Activate Live Search','Stop Live Search']);
+  assert.equal(b.searches().length,0);
+});
+test('only a matching local desktop document and the current host proof grant a connector session',async()=>{
+  const b=browser(), page=b.addTab('http://127.0.0.1:47853/',22,true);
+  function connect(url=page.url){
+    const answers=[];
+    const port={name:'noki-local',sender:{tab:page,documentId:'doc',url,frameId:0,id:ext},
+      onMessage:event(),onDisconnect:event(),postMessage:msg=>answers.push(msg),
+      disconnect(){this.closed=true;this.onDisconnect.emit();}};
+    b.chrome.runtime.onConnect.emit(port);
+    return {answers,port,send:async msg=>{await Promise.all(port.onMessage.emit(msg));await settle();}};
+  }
+  const wrong=connect('http://127.0.0.1:47854/');
+  assert(wrong.port.closed);
+  const rejected=connect();
+  await rejected.send({type:'hello',proof:'b'.repeat(64)});
+  assert(rejected.port.closed);
+  const accepted=connect();
+  await accepted.send({id:1,cmd:{type:'get'}});
+  assert.equal(accepted.answers.length,0);
+  await accepted.send({type:'hello',proof:'a'.repeat(64)});
+  assert.equal(accepted.answers[0].type,'ready');
+  await accepted.send({id:2,cmd:{type:'save',url:prefix+'fromDesktop'}});
+  const shot=accepted.answers.find(r=>r.type==='snapshot');
+  assert.equal(shot.state.presets.length,1);
+  await accepted.send({id:3,cmd:{type:'startAll'}});
+  assert.equal(b.searches().length,1);
+  page.url='https://example.org/';
+  await accepted.send({id:4,cmd:{type:'stopAll'}});
+  assert.match(accepted.answers.at(-1).error,/Reconnect/);
+  assert.equal(b.searches().length,1);
+});

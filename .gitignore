@@ -1,0 +1,18 @@
+# Keep local backups, release artifacts and personal files out of Git.
+*.zip
+*.crx
+*.pem
+Trade-Presets-*.json
+SHA256SUMS.txt
+latest.json
+_metadata/
+node_modules/
+dist/
+.env*
+*.log
+.DS_Store
+Thumbs.db
+noki-install.json
+*.exe
+*.tmp
+*.pdb

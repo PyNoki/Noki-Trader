@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Noki Trader · PoE 2</title>
+<link rel="icon" href="icons/mark-32.png"><link rel="stylesheet" href="desk.css">
+<script defer src="links.js"></script><script defer src="engine.js"></script><script defer src="backup.js"></script><script defer src="updates.js"></script>
+<script defer src="desktop-client.js"></script><script defer src="desk.js"></script><script defer src="desktop-panel.js"></script><script defer src="update-panel.js"></script>
+</head>
+<body>
+<header><nav class="wrap flex" aria-label="Dashboard">
+  <div class="brand flex"><img width="34" height="34" src="icons/mark-48.png" alt="">Noki Trader <span class="tag">POE 2</span></div>
+  <div class="push flex">
+    <button class="quiet" id="version" title="Updates and preset backups" hidden>Updates</button>
+    <button class="quiet" id="session" data-cmd="login">Check sign-in</button>
+    <button data-cmd="dock" id="dock" title="Keep dashboard controls beside Trade in this window" class="subtle" data-icon="dock" hidden>Dock</button>
+    <button data-cmd="trade" class="subtle" data-icon="out">Open Trade</button>
+    <button class="quiet icon" aria-label="Settings" title="Settings" data-icon="tune" data-cmd="settings"></button>
+  </div>
+</nav></header>
+<main class="wrap">
+  <section id="connection" class="panel" hidden>
+    <div class="flex"><strong id="connectionName">Connect PoE 2 Trade</strong><button class="quiet push" id="connectAgain">Refresh</button></div>
+    <p id="connectionText">Use your signed-in browser for live search and one-click imports. You can save and edit links now.</p>
+    <div id="connectGuide">
+      <ol><li>Open <button class="inlineCopy" id="extensionPage">edge://extensions</button> in this browser. Click the address to copy it.</li>
+      <li>Enable <strong>Developer mode</strong>, choose <strong>Load unpacked</strong> and select this folder.</li></ol>
+      <div class="flex folder"><input id="connectorPath" readonly aria-label="Connector folder"><button id="copyFolder">Copy path</button><button id="openFolder" class="subtle">Open folder</button></div>
+      <p>Refresh this page once after setup. Sign in on the official Trade site if prompted.</p>
+    </div>
+    <button class="accent" id="reloadBridge" hidden>Refresh connector</button>
+  </section>
+  <section class="notice" id="local" hidden>
+    <div><b>Local link editor</b><p>To run live searches in your signed-in browser, load this folder as an unpacked extension and open it from the toolbar. This preview saves links separately.</p></div>
+    <a class="btn" href="README.md" target="_blank" rel="noopener">Setup guide</a>
+  </section>
+  <section class="headline flex">
+    <div><h1>Watchlist</h1><p id="summary">Your saved trade searches</p></div>
+    <div class="push flex"><button id="stopAll" data-cmd="stopAll" data-icon="stop">Stop all</button>
+    <button id="startAll" data-cmd="startAll" data-icon="play" class="accent">Start all</button></div>
+  </section>
+  <section id="alerts" aria-live="polite"></section>
+  <section class="panel meters" aria-label="Active search statistics">
+    <div class="meter"><i data-icon="pulse" class="mint"></i><span>Live</span><strong id="nLive">0</strong><small id="limit"></small></div>
+    <div class="meter"><i data-icon="clock" class="amber"></i><span>Queued</span><strong id="nQueue">0</strong><small>5s apart</small></div>
+    <div class="meter"><i data-icon="layers" class="blue"></i><span>Passed</span><strong id="nPassed">0</strong></div>
+    <div class="meter"><i data-icon="shield" class="lilac"></i><span>Filtered</span><strong id="nSkipped">0</strong></div>
+    <button id="pause" data-cmd="pause" data-icon="pause" class="subtle">Pause results</button>
+  </section>
+  <div class="layout">
+    <section class="panel board">
+      <div class="flex tools">
+        <label class="search"><i data-icon="search"></i><input id="filter" type="search" placeholder="Find a preset" aria-label="Find a preset"></label>
+        <select id="status" aria-label="Filter presets by status"><option value="">All statuses</option><option value="live">Live</option><option value="queued">Queued</option><option value="starting">Starting</option><option value="check">Needs attention</option><option value="off">Off</option></select>
+        <div class="flex push">
+          <button id="import" data-cmd="import" title="Save all open PoE 2 search links without closing the originals" data-icon="import" class="quiet">Import tabs</button>
+          <button data-cmd="new" data-icon="add" class="new">Add preset</button>
+        </div>
+      </div>
+      <div class="row headings" aria-hidden="true"><span>Preset / League</span><span>Price</span><span>State</span><span>Passed</span><span>Controls</span></div>
+      <div id="rows"></div>
+      <section id="empty">
+        <div class="illustration" aria-hidden="true"><i data-icon="layers"></i></div>
+        <h2>Bring your searches together</h2>
+        <p>Import your open Trade tabs, paste a link, or choose <strong>Send to trade dashboard</strong> on any PoE 2 item search.</p>
+        <div class="flex center"><button data-cmd="import" class="accent" id="bulk" data-icon="import">Import open searches</button><button data-cmd="new" data-icon="link">Paste link</button></div>
+      </section>
+      <div id="noHits" hidden>No presets match those filters. <button data-cmd="clear" class="quiet">Clear filters</button></div>
+    </section>
+    <aside>
+      <section class="panel filters">
+        <div class="flex"><i class="mint" data-icon="shield"></i><h2>Smart filter</h2><button id="smart" data-cmd="smart" class="switch push" role="switch" aria-label="Smart filtering" aria-checked="true"></button></div>
+        <dl><dt>Per search</dt><dd id="per"></dd><dt>Across searches</dt><dd id="allGap"></dd><dt>Repeat results</dt><dd id="repeats"></dd></dl>
+        <button class="quiet wide" data-icon="tune" data-cmd="settings">Adjust limits</button>
+      </section>
+      <section class="panel recent">
+        <div class="flex"><i data-icon="pulse"></i><h2>Recent matches</h2></div>
+        <div id="activity"></div>
+      </section>
+    </aside>
+  </div>
+  <footer>Local to this browser profile <span>·</span> This product isn't affiliated with or endorsed by Grinding Gear Games in any way.</footer>
+</main>
+<dialog id="edit"><form id="save">
+  <div class="flex"><h2 id="editHeading">Add preset</h2><button type="button" class="icon push quiet" aria-label="Close" data-icon="close" data-cmd="close"></button></div>
+  <label>Trade search URL<textarea id="url" placeholder="https://pathofexile2.com/trade/search/poe2/…" required rows="3" maxlength="131072" spellcheck="false"></textarea></label>
+  <p id="linkHint" class="hint"></p>
+  <label>Preset name<input id="name" maxlength="100" placeholder="Use item name"></label>
+  <fieldset id="prices" disabled>
+    <label>Min<input id="min" type="number" step="any" min="0" placeholder="Any"></label>
+    <label>Max<input id="max" type="number" step="any" min="0" placeholder="Any"></label>
+    <label>Currency<select id="currency"></select></label>
+  </fieldset>
+  <div id="versions"></div>
+  <p id="restart" class="hint">Changing the search will restart it through the five-second queue.</p>
+  <p class="error" role="alert"></p>
+  <div class="actions flex"><button type="button" class="quiet danger" id="remove" data-cmd="remove">Delete</button><button type="button" class="quiet push" data-cmd="close">Cancel</button><button id="saveBtn" class="accent">Save preset</button></div>
+</form></dialog>
+<dialog id="prefs"><form id="limits">
+  <div class="flex"><h2>Search limits</h2><button type="button" class="icon push quiet" aria-label="Close" data-icon="close" data-cmd="close"></button></div>
+  <label>Maximum active searches<input id="cap" type="number" step="1" min="1" max="30" required></label>
+  <p class="hint">Starts are always at least 5 seconds apart. Additional searches wait for a free slot. Lowering the cap leaves existing searches running.</p>
+  <label class="check"><input type="checkbox" id="enabled"> Use smart filtering</label>
+  <div class="pair">
+    <label>Per search (seconds)<input id="spacing" type="number" step="0.1" min="0" max="120" required></label>
+    <label>Across searches (seconds)<input id="globalGap" type="number" step="0.1" min="0" max="120" required></label>
+  </div>
+  <p class="hint">Skip repeat batches for 60 seconds and respect Confirm-3 travel and manual pauses. Skipped listings are dropped. Use 0 to disable a spacing rule.</p>
+  <p class="hint">The official site sets its own limits. A rate warning blocks starts and results until the cooldown ends and you resume.</p>
+  <p class="error" role="alert"></p>
+  <div class="actions flex"><button type="button" class="quiet push" data-cmd="close">Cancel</button><button class="accent">Save limits</button></div>
+</form></dialog>
+<dialog id="maintenance" aria-labelledby="updateTitle">
+  <div class="flex"><h2 id="updateTitle">Updates &amp; backups</h2><button type="button" class="icon push quiet" aria-label="Close" data-icon="close" data-cmd="close"></button></div>
+  <div class="installLine flex"><span>Installed <strong id="installed"></strong></span><a class="quiet push btn" id="releases" target="_blank" rel="noopener noreferrer" hidden>Releases ↗</a></div>
+  <section id="windowsUpdates" hidden>
+    <p id="appStatus" role="status">Checking the desktop app…</p>
+    <div class="flex updateButtons"><button id="checkDesktop">Check for updates</button><button id="applyDesktop" class="accent" hidden>Install &amp; restart</button></div>
+    <p class="hint">Windows will ask before installing. Keep NokiTrader.exe in a writable folder. Updates keep your saved searches.</p>
+    <label class="check"><input type="checkbox" id="dailyDesktop" checked> Check for new releases once a day</label>
+  </section>
+  <section id="extensionUpdates">
+  <label>GitHub release source<input id="repository" placeholder="owner/project" spellcheck="false" autocomplete="off" maxlength="250"></label>
+  <p class="hint">Use a repository you trust. Leave this blank to turn off release checks.</p>
+  <label class="check"><input id="daily" type="checkbox"> Check once a day when the dashboard opens</label>
+  <div class="flex updateButtons"><button type="button" id="saveSource">Save source</button><button type="button" class="accent" id="checkNow">Save &amp; check</button></div>
+  <p class="hint" id="releaseStatus" role="status"></p>
+  <a class="btn accent" id="releaseZip" target="_blank" rel="noopener noreferrer" hidden>Download Noki Trader</a>
+  <details id="upgradeHelp"><summary>Refresh the browser connector</summary>
+    <p class="hint">Run NokiTrader.exe to update the desktop app and connector files. Stop searches before reloading the connector. Keep it installed to preserve its saved data.</p>
+    <button id="reloadExtension" type="button">Reload extension</button>
+  </details>
+  </section>
+  <section class="backups"><h2>Preset backups</h2>
+    <p class="hint">Save your searches, link history and filters. Restore adds new presets without starting them. It imports limits only when your watchlist is empty.</p>
+    <div class="flex updateButtons"><button type="button" data-icon="import" id="exportFile">Export JSON</button><button type="button" id="restoreFile">Restore backup</button></div>
+    <input type="file" hidden id="backupFile" accept=".json,application/json">
+    <p class="hint" id="backupStatus" role="status"></p>
+  </section>
+  <p class="error" role="alert"></p>
+</dialog>
+<div id="toast" role="status" hidden></div>
+</body></html>

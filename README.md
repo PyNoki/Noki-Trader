@@ -1,0 +1,52 @@
+# Noki Trader
+
+A local Windows dashboard for managing Path of Exile 2 Trade searches in a signed-in Chromium browser. Save a watchlist, edit prices, stagger live searches and open a match in the official Trade site.
+
+[**Download NokiTrader.exe**](https://github.com/PyNoki/Noki-Trader/releases/latest/download/NokiTrader.exe) · [Releases and SHA-256 checksums](https://github.com/PyNoki/Noki-Trader/releases/latest)
+
+## First launch
+
+1. Save `NokiTrader.exe` in a writable folder on your Windows PC. Keep its filename for in-place updates. The executable is unsigned. Download it from this repository and compare its SHA-256 hash with the release checksum.
+2. Run the EXE. It opens [the local dashboard](http://127.0.0.1:47853/) in your default browser and adds a tray icon. If you normally trade in another profile, open that address there. You can paste links, save presets and edit prices immediately.
+3. For live searches and the on-page button, connect your browser once. In Edge open `edge://extensions`, or in Chrome open `chrome://extensions`. Turn on **Developer mode**, select **Load unpacked**, and select the folder shown by the dashboard. Use **Copy path** to copy the full folder name. The EXE supplies the connector at `%LOCALAPPDATA%\NokiTrader\Connector`.
+4. Refresh the dashboard and any open Trade pages. Use **Open Trade** to check your session. If prompted, sign in on the [official site](https://pathofexile2.com/trade/search/poe2) and press **Resume** back in the dashboard. The app never requests your password, session cookie or API key.
+
+The browser connector is required because a localhost page cannot access another site's signed-in tab or operate its buttons directly. Your existing browser profile handles login. Use the same profile for Trade and the dashboard.
+
+**Moving from Trade Dashboard 0.2** — stop searches and choose the version number, then **Export JSON** in the old extension. Disable the old extension to avoid duplicate controls. After connecting Noki Trader, select the version number and **Restore backup**. Backups include names, full search links, price history links and filtering preferences. Keep them private.
+
+## Bring over your searches
+
+- **Import tabs** saves open PoE 2 item searches without closing them. Close your old live copies after verifying the import. Outside live URLs count toward the cap.
+- On a results page press **Send to trade dashboard** in the lower left. Run the search first so the URL contains your latest criteria.
+- Use **Add preset** to paste a link, or the pencil button to change a name, price range or currency. Empty price fields remove those limits. Other query filters are preserved. Active searches restart through the queue after a change.
+- The editor offers the current, previous and original links when distinct. A short server ID can be saved, but price editing requires a full URL with the search filters.
+
+## Run the watchlist
+
+Switch on one search or press **Start all**. The dashboard collects native Trade pages into a collapsed tab group in the same browser window. Each live search still uses one browser tab. **Dock** keeps controls visible beside the official results. The eye icon and recent match list open the managed page. The external arrow opens the saved static search.
+
+Starts are at least five seconds apart. Each managed page has up to 20 seconds to display one recognizable, enabled English **Activate Live Search** button. It receives at most one activation click. Green means authentication or an incoming listing confirmed the live feed. If a control is ambiguous or a page stays at **Check Trade**, inspect the page manually. The app does not click Travel, Whisper, trade confirmations or sign-in prompts.
+
+**Cancel queue** leaves running searches alone. **Stop all** removes pending starts and requests **Stop Live Search** on each managed page if available, then closes those managed pages. A page repurposed for another search or site is left open. Closing the dashboard or exiting the tray alone does not stop browser searches. Stop them first. If the browser restores old tabs after a reboot, check them before starting again.
+
+## Filtering and traffic
+
+- The default active cap is 20, adjustable from 1 to 30. Excess presets wait. This is a local setting, not an allowance from the site.
+- The smart filter drops bursts within three seconds per search and 1.5 seconds across managed searches on the same origin. Complete repeat batches are suppressed within each search for 60 seconds. A mixed batch passes as a whole. Simultaneous arrivals can race the shared timer.
+- If an existing compatible filter has set a manual or travel pause, the dashboard respects that timing. **Pause results** drops incoming batches for 30 seconds without disconnecting. Skipped batches are never replayed.
+- Sign-out blocks starts. If Trade exposes rate headers showing 80% usage, the dashboard waits for that rule's time window. HTTP 429 or live close code 1013 blocks starts and managed results until the countdown finishes and you press **Resume**. The dashboard respects an exposed Retry-After, with a 60-second fallback. The site controls network connections and retries. Throttling is still possible.
+
+## Updates and data
+
+Select the version number in the header for **Check for updates**, **Install & restart**, and JSON backup controls. You can also check from the tray. Automatic checks use the latest public GitHub release when the dashboard opens, at most once a day. A Windows prompt requests approval before installing an update. The updater verifies the release URL, SHA-256 digest, product and version, keeps the previous executable and checks the new app's startup. A failed start can leave an inactive update file beside the restored program.
+
+Stop searches before updating. If a newer browser connector is included, use **Refresh connector** or the browser's extension reload button and refresh Trade pages. Keep the connector installed at the same path. Presets are saved locally per browser profile. Restore merges missing searches without starting them and applies filter preferences only to an empty watchlist.
+
+The EXE binds only to `127.0.0.1:47853`. It serves the dashboard and updater status. Searches saved before the connector is available use browser-local storage and are merged on connection. The connector keeps presets and settings in extension-local storage. It uses session storage for managed tabs, queue and counters. The GitHub version check sends no watchlist data. No telemetry service is included.
+
+## Development and limits
+
+Requires 64-bit Windows with .NET Framework 4.8 and a current desktop Edge or Chrome profile that allows unpacked extensions. See [Building and releasing](RELEASING.md) for the developer workflow.
+
+This product isn't affiliated with or endorsed by Grinding Gear Games in any way. Live Trade controls are outside the documented developer API. Review the [site terms](https://www.pathofexile.com/legal/terms-of-use-and-privacy-policy) and [developer policies](https://www.pathofexile.com/developer/docs/index) before use. Site changes or browser suspension may affect detection and live searches.
