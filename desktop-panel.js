@@ -9,21 +9,43 @@
     firefox:{name:'Firefox',address:'about:debugging#/runtime/this-firefox'}
   };
   const current=/Firefox\//.test(navigator.userAgent)?'firefox':/Edg\//.test(navigator.userAgent)?'edge':'chrome';
-  let selected=current, expanded=false, selection=0;
+  let selected=current, expanded=null, selection=0;
+  // The extension and the Windows app answer independently. Brief worker
+  // restarts should not insert setup steps above the watchlist.
+  let helpTimer=null, helpDue=false, hostFailed=false;
   function showConnector(){
-    const stale=connected && app && (!desktop.version || app.version!==desktop.version);
-    const optional=connected && !!app && !stale;
+    const ready=connected && !!app;
+    if(ready || hostFailed){
+      clearTimeout(helpTimer);
+      helpTimer=null;
+      helpDue=false;
+    }else if(!helpDue && helpTimer===null){
+      helpTimer=setTimeout(()=>{
+        helpTimer=null;
+        helpDue=true;
+        showConnector();
+      },2500);
+    }
+    // Keep the last version and guide text in place through a short retry.
+    // A manual choice takes precedence over automatic first-run help.
+    const known=ready || (!!app && desktop.wasLinked && !helpDue);
+    const stale=known && (!desktop.version || app.version!==desktop.version);
+    const reconnect=helpDue && !connected && desktop.wasLinked;
+    const guide=!stale && (expanded ?? (helpDue && !connected && !desktop.wasLinked));
+    const needsAttention=stale || hostFailed || reconnect || (helpDue && connected);
     const loaded=desktop.version?'v'+desktop.version:'an unknown version';
-    $('browserSetup').hidden=!optional;
-    $('browserSetup').setAttribute('aria-expanded',String(expanded));
-    $('connection').hidden=optional&&!expanded;
-    $('connectGuide').hidden=!!stale;
+    $('browserSetup').hidden=!!stale;
+    $('browserSetup').setAttribute('aria-expanded',String(guide));
+    $('connection').hidden=!guide && !needsAttention;
+    $('connectGuide').hidden=!guide;
     $('reloadBridge').hidden=!stale;
-    label('connectionName',stale?'Refresh your connector':optional?'Browser setup':connected?'Checking connector':desktop.wasLinked?'Reconnect to Trade':'Connect PoE 2 Trade');
-    label('connectionText',stale?browsers[current].name+' loaded '+loaded+'. Noki Trader requires v'+app.version+'. Use Stop all, then Refresh connector and reload your Trade pages. New searches are disabled until the versions match.':
-      optional?browsers[current].name+' is connected with Noki Trader Connector '+loaded+'. Use the steps below to connect another browser.':
+    label('connectionName',hostFailed?'Desktop app unavailable':stale?'Refresh your connector':reconnect?'Reconnect to Trade':known||guide?'Browser setup':'Checking connector');
+    label('connectionText',hostFailed?'Start NokiTrader.exe and refresh this browser page.':
+      stale?browsers[current].name+' loaded '+loaded+'. Noki Trader requires v'+app.version+'. Use Stop all, then Refresh connector and reload your Trade pages. New searches are disabled until the versions match.':
+      known?browsers[current].name+' loaded Noki Trader Connector '+loaded+'. Use the steps below to connect another browser.':
       connected?'Checking the desktop version before enabling searches.':
-      desktop.wasLinked?'Your browser connection was interrupted. Refresh this page.':'Use the browser where you sign in to Trade for live searches and imports.');
+      reconnect?'Trying to reconnect. If the connector stays offline, refresh this page or open Browser setup.':
+      'Use the browser where you sign in to Trade for live searches and imports.');
   }
   function showPath(){
     const path=selected==='firefox'?(app?.firefoxFolder?app.firefoxFolder+'\\manifest.json':''):app?.folder||'';
@@ -76,8 +98,8 @@
     $('setup'+browser.name).onclick=()=>setup(key,true);
   }
   choose(current);
-  window.addEventListener('noki:status',()=>{expanded=false;showConnector();});
-  $('browserSetup').onclick=()=>{expanded=!expanded;showConnector();};
+  window.addEventListener('noki:status',showConnector);
+  $('browserSetup').onclick=()=>{expanded=$('connectGuide').hidden;showConnector();};
   $('connectAgain').onclick=()=>location.reload();
   $('openFolder').onclick=()=>desktop.host(selected==='firefox'?'firefoxFolder':'folder').catch(problem);
   $('extensionPage').onclick=()=>setup(selected,false);
@@ -102,6 +124,7 @@
   };
   function reflect(state){
     app=state;
+    hostFailed=false;
     const changed=desktop.requiredVersion!==app.version;
     desktop.requiredVersion=app.version;
     showPath();
@@ -160,5 +183,8 @@
   poll().then(()=>{
     // Import an older opt-out once, without overwriting an explicit tray choice.
     if(app.startupConfigured===false && localStorage.getItem('noki:daily')==='off')return request('startupOff');
-  }).catch(()=>label('connectionText','Start NokiTrader.exe and refresh this browser page.'));
+  }).catch(()=>{
+    if(!app){hostFailed=true;showConnector();}
+    else label('appStatus','Could not save your startup preference. Check the app and try again.');
+  });
 })();

@@ -17,10 +17,37 @@ const agents = {
 };
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
+// Let connector timeouts and desktop update polling run independently.
+function clock(){
+  let now=0, next=0;
+  const tasks=new Map();
+  return {
+    setTimeout(fn,ms){
+      if(ms===300)return queueMicrotask(fn);
+      tasks.set(++next,{fn,at:now+ms});
+      return next;
+    },
+    clearTimeout(id){tasks.delete(id);},
+    async advance(ms){
+      const end=now+ms;
+      for(;;){
+        const item=[...tasks].sort((a,b)=>a[1].at-b[1].at)[0];
+        if(!item || item[1].at>end)break;
+        const [id,{fn,at}]=item;
+        tasks.delete(id);
+        now=at;
+        await fn();
+        await settle();
+      }
+      now=end;
+    }
+  };
+}
+
 // Run the desktop panel with a simulated host and clipboard. No native requests.
 async function panel(current, { connected = false, denied = false, state = {}, daily = null, active = false } = {}) {
   const hostState = { ...app, ...state };
-  const pending = [];
+  const time = clock();
   const elements = new Map(), commands = [], copies = [], errors = [];
   function $(id) {
     if (!elements.has(id)) elements.set(id, {
@@ -47,8 +74,8 @@ async function panel(current, { connected = false, denied = false, state = {}, d
       copies.push(text);
     } } },
     localStorage: { getItem: key => key === 'noki:daily' ? daily : null },
-    window: new EventTarget(), s: { queue: active ? ['next'] : [], slots: {} }, clearTimeout,
-    setTimeout(fn, ms) { if (ms === 300) queueMicrotask(fn); else pending.push(fn); },
+    window: new EventTarget(), s: { queue: active ? ['next'] : [], slots: {} },
+    setTimeout:time.setTimeout, clearTimeout:time.clearTimeout,
     render() {}, toast() {}, problem(error) { errors.push(error.message); },
   });
   await settle();
@@ -60,7 +87,7 @@ async function panel(current, { connected = false, denied = false, state = {}, d
     await settle();
     assert.deepEqual(errors, []);
   }
-  return { $, click, commands, copies, hostState, pending, errors };
+  return { $, click, commands, copies, hostState, advance:time.advance, errors };
 }
 
 for (const [name, address] of [
@@ -144,7 +171,7 @@ test('the EXE owns startup checks and an older opt-out migrates only once', asyn
 });
 
 test('the dashboard follows update progress through verification and restart', async () => {
-  const { $, hostState, pending } = await panel('chrome', {
+  const { $, hostState, advance, commands } = await panel('chrome', {
     state: { status: 'updating', phase: 'downloading', percent: 61, latest: '0.4.3' }
   });
   assert.equal($('checkDesktop').disabled, true);
@@ -153,18 +180,21 @@ test('the dashboard follows update progress through verification and restart', a
   assert.equal($('appProgress').value, 61);
   assert.match($('appStatus').textContent, /61%/);
   hostState.phase = 'verifying';
-  await pending.shift()();
+  await advance(650);
   assert.equal($('appProgress').value, undefined);
   assert.match($('appStatus').textContent, /Verifying/);
   hostState.phase = 'installing';
-  await pending.shift()();
+  await advance(650);
   assert.match($('appStatus').textContent, /reopen automatically/);
   Object.assign(hostState, { status: 'updated', phase: 'updated', latest: null, version: '0.4.3' });
-  await pending.shift()();
+  await advance(650);
   assert.equal($('appProgress').hidden, true);
   assert.equal($('checkDesktop').disabled, false);
   assert.equal($('installed').textContent, 'v0.4.3');
-  assert.equal(pending.length, 0);
+  assert.equal($('connection').hidden,true);
+  await advance(1000);
+  assert.equal($('connection').hidden,false);
+  assert.deepEqual(commands,['state','state','state']);
 });
 
 test('the dashboard rejects an update while a search is queued', async () => {
@@ -179,7 +209,8 @@ test('the dashboard rejects an update while a search is queued', async () => {
 
 // Load the real dashboard and connector panel together so both button states
 // and the outgoing command guard are exercised, including connection races.
-async function dashboard(browser, { installed='0.4.5', loaded='0.4.4', preview }={}) {
+async function dashboard(browser, { installed='0.4.5', loaded='0.4.4', preview, hostReady }={}) {
+  const time=clock();
   const elements=new Map(), requests=[], listeners={};
   const $=id=>{
     if(!elements.has(id))elements.set(id,{
@@ -210,7 +241,7 @@ async function dashboard(browser, { installed='0.4.5', loaded='0.4.4', preview }
   const host={version:installed,status:'idle',startupConfigured:true};
   const desktop={
     start(status,snapshot){this.status=status;this.snapshot=snapshot;},
-    async host(verb){assert.equal(verb,'state');return {...host};},
+    async host(verb){assert.equal(verb,'state');if(hostReady)await hostReady();return {...host};},
     async call(cmd){
       if(cmd.type==='get')return {state};
       requests.push(cmd);
@@ -218,7 +249,7 @@ async function dashboard(browser, { installed='0.4.5', loaded='0.4.4', preview }
   };
   const context=vm.createContext({
     NokiDesktop:desktop,window:new EventTarget(),CustomEvent,TextEncoder,
-    navigator:{userAgent:agents[browser]},setTimeout(){},clearTimeout(){},setInterval(){},
+    navigator:{userAgent:agents[browser]},setTimeout:time.setTimeout,clearTimeout:time.clearTimeout,setInterval(){},
     document:{getElementById:$,querySelectorAll:()=>[],querySelector:()=>null,
       addEventListener(name,callback){listeners[name]=callback;}},
     localStorage:{getItem:key=>key==='preview'?JSON.stringify(preview):null,removeItem(){}}
@@ -230,9 +261,92 @@ async function dashboard(browser, { installed='0.4.5', loaded='0.4.4', preview }
   state.presets=['a','b'].map(id=>({id,name:id,league:'Example',price:{currency:''},url:'https://pathofexile2.com/trade/search/poe2/Example/'+id}));
   load('desk.js');
   load('desktop-panel.js');
-  await desktop.status(true,loaded);
+  if(loaded)await desktop.status(true,loaded);
   await settle();
-  return {$,desktop,host,requests,state,click,call:context.call};
+  return {$,desktop,host,requests,state,click,call:context.call,advance:time.advance};
+}
+
+test('missing connector opens first-time setup after a grace period and respects dismissal',async()=>{
+  const {$,advance,desktop}=await dashboard('chrome',{loaded:null});
+  assert.equal($('browserSetup').hidden,false);
+  assert.equal($('connection').hidden,true);
+  await advance(2300);
+  assert.equal($('connection').hidden,true);
+  await advance(300);
+  assert.equal($('connection').hidden,false);
+  assert.equal($('connectGuide').hidden,false);
+  assert.equal($('browserSetup')['aria-expanded'],'true');
+  $('browserSetup').onclick();
+  await desktop.checkVersion();
+  await advance(5000);
+  assert.equal($('connection').hidden,true);
+});
+
+test('a slow Windows version check leaves setup closed and a failed one shows recovery',async()=>{
+  const ready=Promise.withResolvers();
+  const {$,advance}=await dashboard('firefox',{loaded:'0.4.5',hostReady:()=>ready.promise});
+  assert.equal($('connection').hidden,true);
+  assert.equal($('startAll').disabled,true);
+  await advance(1100);
+  ready.resolve();
+  await settle();
+  await advance(3000);
+  assert.equal($('connection').hidden,true);
+  assert.equal($('startAll').disabled,false);
+  const failed=await dashboard('chrome',{hostReady:async()=>{throw Error('offline');}});
+  assert.equal(failed.$('connection').hidden,false);
+  assert.match(failed.$('connectionText').textContent,/Start NokiTrader/);
+  assert.equal(failed.$('startAll').disabled,true);
+});
+
+for(const browser of ['chrome','firefox']){
+  test(browser+' keeps setup and the watchlist stable during startup and brief reconnects',async()=>{
+    const {$,desktop,state,advance,call}=await dashboard(browser,{loaded:null});
+    await advance(1200);
+    assert.equal($('connection').hidden,true);
+    await desktop.status(true,'0.4.5');
+    const alert=$('alerts').innerHTML;
+    state.armed=true;
+    desktop.snapshot(state);
+    for(const open of [false,true]){
+      if(open)$('browserSetup').onclick();
+      const versionText=$('connectionText').textContent;
+      await desktop.status(false);
+      assert.equal($('startAll').disabled,true);
+      assert.equal($('armTravel').disabled,true);
+      assert.equal($('travelPanel').hidden,false);
+      assert.equal($('alerts').innerHTML,alert);
+      await assert.rejects(call({type:'startAll'}),/reconnect/);
+      await advance(1600);
+      assert.equal($('browserSetup').hidden,false);
+      assert.equal($('connection').hidden,!open);
+      assert.equal($('connectionText').textContent,versionText);
+      await desktop.status(true,'0.4.5');
+      await advance(3000);
+      assert.equal($('connection').hidden,!open);
+      assert.equal($('browserSetup')['aria-expanded'],String(open));
+      assert.equal($('startAll').disabled,false);
+    }
+  });
+
+  test(browser+' shows compact recovery for a sustained outage and ignores a late old response',async()=>{
+    const {$,desktop,state,advance}=await dashboard(browser,{loaded:'0.4.5'});
+    const old=Promise.withResolvers(), call=desktop.call;
+    desktop.call=()=>old.promise;
+    const delayed=desktop.status(true,'0.4.4');
+    await desktop.status(false);
+    await advance(3000);
+    assert.equal($('connection').hidden,false);
+    assert.equal($('connectGuide').hidden,true);
+    assert.match($('connectionName').textContent,/Reconnect/);
+    desktop.call=call;
+    await desktop.status(true,'0.4.5');
+    old.resolve({state:{...state,presets:[]}});
+    await delayed;
+    assert.equal($('connection').hidden,true);
+    assert.equal($('startAll').disabled,false);
+    assert.equal(desktop.version,'0.4.5');
+  });
 }
 
 for(const browser of ['chrome','firefox']){

@@ -154,7 +154,7 @@ function alerts() {
   else if(queue) html=box('Starting searches','Next up in '+secs(s.nextAt-Date.now())+' · '+(E.find(s,s.queue[0])?.name||'Saved search'),'',false);
   else if(Object.keys(s.errors).length) html=box('Some searches need attention',Object.values(s.errors)[0],'',true);
   else if(late) html=box('Check the trade page','Use the eye button to check sign-in or inspect the Live Search button. Ambiguous controls require a manual click.',btn('login','Open Trade'),false);
-  if(!html && connected && s.auth==='unknown' && !Object.keys(s.slots).length && s.presets.length>0) {
+  if(!html && (connected || desktop?.wasLinked) && s.auth==='unknown' && !Object.keys(s.slots).length && s.presets.length>0) {
     html=box('Use your existing Trade login','Open Trade in this browser profile to check your session. Sign in there if prompted. No access key or session cookie is needed.',btn('login','Check session'),false);
   }
   setHTML($('alerts'),html);
@@ -174,7 +174,8 @@ function render() {
   $('smart').setAttribute('aria-checked',String(cfg.enabled));
   for(const [id,ms] of [['per',cfg.spacing],['allGap',cfg.globalGap]]) label(id,cfg.enabled&&ms?ms/1000+'s':'Off');
   label('repeats',cfg.enabled?'Skip for 60s':'Off');
-  $('travelPanel').hidden=!connected;
+  // Keep the last watchlist layout while the connector restores its port.
+  $('travelPanel').hidden=!connected && !desktop?.wasLinked;
   const armed=!!s.armed, cooldown=(s.travelUntil||0)-Date.now();
   const linked=slots.filter(x=>x.grabber && x.allowed);
   const synced=linked.filter(confirmed);
@@ -184,6 +185,7 @@ function render() {
   const needsLink=!!blocked && armed;
   const link=$('linkGrabber');
   link.hidden=!blocked;
+  link.disabled=!connected;
   link.dataset.id=blocked?.[0]||'';
   label('linkGrabber',blocked?.[1].grabber?'Link on Trade':'Check Grabber on Trade');
   label('armedState',!armed?(s.armOnStart?'Auto':'Off'):synced.length===live && live?'Armed':synced.length?'Partial':needsLink?'Needs link':'Waiting');
@@ -195,7 +197,7 @@ function render() {
   label('armLabel',!armed && s.armOnStart?'Auto-arm':'Arm Grabber');
   label('armValue',requested?'On':'Off');
   $('armTravel').title=requested?'Disarm Grabber and keep searches live':'Arm Grabber for managed searches';
-  $('armTravel').disabled=!canStart()&&!armed&&!s.armOnStart;
+  $('armTravel').disabled=!connected || (!canStart()&&!armed&&!s.armOnStart);
   $('armTravel').setAttribute('aria-checked',String(requested));
   const hint=!armed && s.armOnStart?'Grabber will arm when you start a search.':
     !slots.length && armed?'New live searches will arm as they connect.':
@@ -356,7 +358,9 @@ async function init(){
     // after the user has chosen it in the new individual-tab dashboard.
     if(stored.settings)s.settings=E.readSettings({...stored.settings,packed:stored.tabModeVersion===1 && stored.settings.packed===true});
     if(desktop) {
+      let connectionId=0;
       desktop.start(async (linked,version)=>{
+        const id=++connectionId;
         if(!linked){
           connected=false;
           window.dispatchEvent(new CustomEvent('noki:status'));
@@ -368,16 +372,19 @@ async function init(){
           if(localWatch && !desktop.wasLinked){
             const data=TradeBackup.exportData(s);
             await desktop.call({type:'restore',text:data});
+            if(id!==connectionId)return;
             localStorage.removeItem('preview');
           }
-          s=(await desktop.call({type:'get'})).state;
+          const result=await desktop.call({type:'get'});
+          if(id!==connectionId)return;
+          s=result.state;
           connected=true;
           desktop.wasLinked=true;
           desktop.version=version;
           for(const id of ['session','bulk','import','dock']) $(id).hidden=false;
           window.dispatchEvent(new CustomEvent('noki:status'));
           render();
-        }catch(err){problem(err);}
+        }catch(err){if(id===connectionId)problem(err);}
       },state=>{if(connected){s=state;if(!document.hidden)render();}});
     }
   }
