@@ -72,14 +72,19 @@ namespace TradeDashboard
                 for (int i = 0; i < 6; i++) Request("GET /", Host, 200, "text/html");
                 // Start the next process while the old listener is active. A
                 // copied handle keeps it bound even after the old server exits.
-                using (var child = Process.Start(new ProcessStartInfo(typeof(LoopbackTests).Assembly.Location, "--rebind") {
-                    UseShellExecute = false, RedirectStandardInput = true, CreateNoWindow = true
+                // Use an event like the installer so a console encoding change or
+                // a redirected input stream cannot change the handoff signal.
+                string id = Guid.NewGuid().ToString("N");
+                using (var released = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\NokiTrader.TestRebind." + id))
+                using (var child = Process.Start(new ProcessStartInfo(typeof(LoopbackTests).Assembly.Location, "--rebind " + id) {
+                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true
                 }))
                 {
                     server.Dispose();
-                    child.StandardInput.WriteLine("start");
-                    child.StandardInput.Close();
-                    Check(child.WaitForExit(15000) && child.ExitCode == 0, "Child could not immediately rebind after HTTP traffic");
+                    released.Set();
+                    var diagnostics = child.StandardError.ReadToEndAsync();
+                    Check(child.WaitForExit(15000), "Child timed out after releasing the listener");
+                    Check(child.ExitCode == 0, "Child rebind failed (" + child.ExitCode + "): " + diagnostics.Result);
                 }
             }
         }
@@ -113,16 +118,22 @@ namespace TradeDashboard
                 { "../not-allowed.txt", new byte[0] },
                 { "api/state", new byte[0] }
             };
-            if (args.Length == 1 && args[0] == "--rebind")
+            if (args.Length == 2 && args[0] == "--rebind")
             {
-                if (Console.ReadLine() != "start") return 1;
-                using (var successor = new Loopback(assets, Api))
+                try
                 {
-                    try { successor.Start(delegate { throw new InvalidOperationException("Port still held"); }); }
-                    catch (InvalidOperationException) { return 2; }
-                    Request("GET /", Host, 200, "text/html");
+                    using (var released = EventWaitHandle.OpenExisting(@"Local\NokiTrader.TestRebind." + args[1]))
+                        Check(released.WaitOne(5000), "No release signal from the parent");
+                    using (var successor = new Loopback(assets, Api))
+                    {
+                        // Exercise the production bounded retry rather than requiring
+                        // Windows to make the port available on the very first bind.
+                        successor.Start(seconds => Check(seconds < 5, "Port remained bound after parent shutdown"));
+                        Request("GET /", Host, 200, "text/html");
+                    }
+                    return 0;
                 }
-                return 0;
+                catch (Exception ex) { Console.Error.WriteLine(ex); return 2; }
             }
             using (var server = new Loopback(assets, Api))
             {
