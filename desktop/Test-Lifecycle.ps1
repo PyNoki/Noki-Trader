@@ -27,6 +27,21 @@ try {
     if (-not $state -or -not $state.folder.EndsWith("\NokiTrader-Test-$($child.Id)\Connector")) {
         throw 'Expected an isolated Noki Trader test host. Check that the desktop app is closed.'
     }
+    if ($state.dashboardRequested -or $state.trayVisible -or $state.phase -ne 'idle') {
+        throw 'A test host must be ready without opening a browser, checking for updates or showing an icon.'
+    }
+    foreach ($verb in 'startupOff','startupOn') {
+        $wanted = $verb -eq 'startupOn'
+        Invoke-RestMethod "$base/api/$verb" -Method Post -Headers $headers -TimeoutSec 3 | Out-Null
+        $clock.Restart()
+        do {
+            Start-Sleep -Milliseconds 75
+            $state = Invoke-RestMethod "$base/api/state" -Method Post -Headers $headers -TimeoutSec 3
+        } while ($state.startupCheck -ne $wanted -and $clock.ElapsedMilliseconds -lt 3000)
+        $path = Join-Path (Split-Path -Parent $state.folder) 'startup-check.txt'
+        if ($state.startupCheck -ne $wanted -or -not $state.startupConfigured -or
+            (Get-Content -LiteralPath $path -Raw) -ne $verb.Substring(7)) { throw 'Startup check setting did not persist.' }
+    }
     # The listener may close before sending the final response.
     try { Invoke-RestMethod "$base/api/exit-test" -Method Post -Headers $headers -TimeoutSec 3 | Out-Null }
     catch { Write-Verbose $_.Exception.Message }

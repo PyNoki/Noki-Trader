@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -14,10 +16,18 @@ namespace TradeDashboard
     // support, CORS, or fallback routes. Only the supplied assets can be served.
     internal sealed class Loopback : IDisposable
     {
+#if LOOPBACK_TESTS || UPDATE_TESTS
+        // A real connector can poll /api/proof while the app is closed. Keep
+        // the request-counting fixtures out of that browser's trusted origin.
+        public const string Origin = "http://127.0.0.1:47863";
+#else
         public const string Origin = "http://127.0.0.1:47853";
+#endif
         private static readonly Uri Address = new Uri(Origin);
         private const int MaxClients = 16;
         private const int TimeoutMs = 4000;
+        private const int MaxBindWaitSeconds = 180;
+        private const uint HandleFlagInherit = 1;
         private const string Json = "application/json; charset=utf-8";
 
         private readonly Dictionary<string, byte[]> assets;
@@ -35,7 +45,62 @@ namespace TradeDashboard
             this.api = api;
         }
 
-        public void Start()
+        // .NET Framework's direct Process.Start can pass socket handles to the
+        // updater or a browser. That keeps the old listener alive after exit.
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+
+        private static bool? HasListener()
+        {
+            try
+            {
+                foreach (var endpoint in IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners())
+                    if (endpoint.Port == Address.Port && (endpoint.Address.Equals(IPAddress.Loopback) ||
+                        endpoint.Address.Equals(IPAddress.Any) || endpoint.Address.Equals(IPAddress.IPv6Any))) return true;
+                return false;
+            }
+            catch (NetworkInformationException) { return null; }
+            catch (System.Security.SecurityException) { return null; }
+        }
+
+        public void Start() { Start(null); }
+
+        public void Start(Action<int> waiting)
+        {
+            var clock = Stopwatch.StartNew();
+            int last = -1;
+            while (true)
+            {
+                try { StartListener(); return; }
+                catch (SocketException ex)
+                {
+                    if (ex.SocketErrorCode != SocketError.AddressAlreadyInUse &&
+                        ex.SocketErrorCode != SocketError.AccessDenied) throw;
+
+                    // A stopping process may still own the endpoint. Never
+                    // enable SO_REUSEADDR or change the trusted local origin.
+                    int elapsed = (int)(clock.ElapsedMilliseconds / 1000);
+                    if (elapsed != last)
+                    {
+                        // Allow a short handoff. Only wait longer when Windows
+                        // confirms there is no live listener on this endpoint.
+                        bool? occupied = elapsed >= 2 ? HasListener() : false;
+                        if (occupied == true)
+                            throw new InvalidOperationException("Another application is listening on " + Address.Authority +
+                                ". Close the other application and reopen Noki Trader.", ex);
+                        if (elapsed >= MaxBindWaitSeconds || occupied == null ||
+                            (elapsed >= 2 && ex.SocketErrorCode == SocketError.AccessDenied))
+                            throw new InvalidOperationException("Windows did not release " + Address.Authority +
+                                ". Check that the local port is available and reopen Noki Trader.", ex);
+                        last = elapsed;
+                        if (waiting != null) waiting(elapsed);
+                    }
+                    Thread.Sleep(200);
+                }
+            }
+        }
+
+        private void StartListener()
         {
             lock (clients)
             {
@@ -44,6 +109,8 @@ namespace TradeDashboard
                 listener.ExclusiveAddressUse = true;
                 try
                 {
+                    if (!SetHandleInformation(listener.Server.Handle, HandleFlagInherit, 0))
+                        throw new System.ComponentModel.Win32Exception();
                     listener.Start(MaxClients);
                     thread = new Thread(Accept) { IsBackground = true, Name = "Noki Trader loopback" };
                     thread.Start();
@@ -72,7 +139,12 @@ namespace TradeDashboard
                 }
                 lock (clients)
                 {
-                    if (disposed || clients.Count >= MaxClients) { client.Close(); continue; }
+                    if (disposed || clients.Count >= MaxClients ||
+                        !SetHandleInformation(client.Client.Handle, HandleFlagInherit, 0))
+                    {
+                        client.Close();
+                        continue;
+                    }
                     clients.Add(client);
                     if (!ThreadPool.QueueUserWorkItem(Serve, client))
                     {

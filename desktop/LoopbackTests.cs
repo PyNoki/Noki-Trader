@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -10,10 +11,11 @@ namespace TradeDashboard
 {
     internal static class LoopbackTests
     {
-        private const string Host = "Host: 127.0.0.1:47853\r\n";
+        private static readonly Uri Address = new Uri(Loopback.Origin);
+        private static readonly string Host = "Host: " + Address.Authority + "\r\n";
         private const string Origin = "Origin: " + Loopback.Origin + "\r\n";
         private const string Marker = "X-Noki-Trader: 1\r\n";
-        private const string Local = Host + Origin + Marker;
+        private static readonly string Local = Host + Origin + Marker;
         private static int count, calls;
 
         private static void Check(bool result, string message)
@@ -36,12 +38,12 @@ namespace TradeDashboard
             {
                 client.ReceiveTimeout = 5000;
                 client.SendTimeout = 5000;
-                client.Connect(IPAddress.Loopback, 47853);
+                client.Connect(IPAddress.Loopback, Address.Port);
                 using (var stream = client.GetStream())
                 {
                     byte[] packet = Encoding.ASCII.GetBytes(line + " HTTP/1.1\r\n" + headers + "\r\n");
                     stream.Write(packet, 0, packet.Length);
-                    client.Client.Shutdown(SocketShutdown.Send);
+                    // Wait for the server to close first, as a browser does.
                     using (var reader = new StreamReader(stream, Encoding.UTF8))
                         response = reader.ReadToEnd();
                 }
@@ -62,7 +64,45 @@ namespace TradeDashboard
             return body;
         }
 
-        public static int Main()
+        private static void CheckHandoff(Dictionary<string, byte[]> assets)
+        {
+            using (var server = new Loopback(assets, Api))
+            {
+                server.Start();
+                for (int i = 0; i < 6; i++) Request("GET /", Host, 200, "text/html");
+                // Start the next process while the old listener is active. A
+                // copied handle keeps it bound even after the old server exits.
+                using (var child = Process.Start(new ProcessStartInfo(typeof(LoopbackTests).Assembly.Location, "--rebind") {
+                    UseShellExecute = false, RedirectStandardInput = true, CreateNoWindow = true
+                }))
+                {
+                    server.Dispose();
+                    child.StandardInput.WriteLine("start");
+                    child.StandardInput.Close();
+                    Check(child.WaitForExit(15000) && child.ExitCode == 0, "Child could not immediately rebind after HTTP traffic");
+                }
+            }
+        }
+
+        private static void CheckRetry(Dictionary<string, byte[]> assets)
+        {
+            using (var held = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+            using (var server = new Loopback(assets, Api))
+            {
+                held.ExclusiveAddressUse = true;
+                held.Bind(new IPEndPoint(IPAddress.Loopback, Address.Port)); // Bound, no live listener.
+                var waits = new List<int>();
+                server.Start(delegate(int elapsed) {
+                    waits.Add(elapsed);
+                    if (elapsed >= 1) held.Close();
+                    Check(elapsed < 5, "Retry did not recover after port release");
+                });
+                Check(waits.Count >= 2 && waits[0] == 0, "No startup progress during a temporary port conflict");
+                Request("GET /", Host, 200, "text/html");
+            }
+        }
+
+        public static int Main(string[] args)
         {
             var assets = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase)
             {
@@ -73,16 +113,32 @@ namespace TradeDashboard
                 { "../not-allowed.txt", new byte[0] },
                 { "api/state", new byte[0] }
             };
+            if (args.Length == 1 && args[0] == "--rebind")
+            {
+                if (Console.ReadLine() != "start") return 1;
+                using (var successor = new Loopback(assets, Api))
+                {
+                    try { successor.Start(delegate { throw new InvalidOperationException("Port still held"); }); }
+                    catch (InvalidOperationException) { return 2; }
+                    Request("GET /", Host, 200, "text/html");
+                }
+                return 0;
+            }
             using (var server = new Loopback(assets, Api))
             {
                 server.Start();
+                var elapsed = Stopwatch.StartNew();
                 bool exclusive = false;
                 using (var other = new Loopback(assets, Api))
                 {
-                    try { other.Start(); }
-                    catch (SocketException) { exclusive = true; }
+                    try { other.Start(delegate(int seconds) { Check(seconds < 5, "Waited on an active listener"); }); }
+                    catch (InvalidOperationException ex)
+                    {
+                        exclusive = ex.InnerException is SocketException && ex.Message.Contains(Address.Authority);
+                    }
                 }
                 Check(exclusive, "A second listener claimed the same address");
+                Check(elapsed.ElapsedMilliseconds < 6000, "Active listener detection took too long");
                 Check(Request("GET /", Host, 200, "text/html") == "Fixture \u2605", "Missing UTF-8 index");
                 Check(Request("GET /dashboard.html", Host, 200) == "Fixture \u2605", "Missing explicit index");
                 Request("GET /desk.js", Host, 200, "text/javascript");
@@ -95,14 +151,14 @@ namespace TradeDashboard
                 foreach (string path in new[] { "/%2e%2e/desk.js", "/desk.js?x=1", "/icons\\mark-32.png",
                     Loopback.Origin + "/desk.js", "/api/proof#suffix" })
                     Request("GET " + path, Host, 400);
-                Request("GET /api/proof", "Host: localhost:47853\r\n", 403);
+                Request("GET /api/proof", "Host: localhost:" + Address.Port + "\r\n", 403);
                 Request("GET /", "", 403);
                 Request("GET /", Host + "Origin: https://example.invalid\r\n", 403);
                 Request("OPTIONS /api/state", Host, 405);
                 Request("PUT /api/state", Local, 405);
                 foreach (string headers in new[] { Host, Host + Marker, Host + Origin, Origin + Marker,
                     Host + Marker + "Origin: null\r\n", Host + Origin + "X-Noki-Trader: 0\r\n",
-                    Host + Marker + "Origin: http://127.0.0.1:47853.invalid\r\n",
+                    Host + Marker + "Origin: " + Loopback.Origin + ".invalid\r\n",
                     "Host: 127.0.0.1:47854\r\n" + Origin + Marker })
                     Request("POST /api/state", headers, 403);
                 foreach (string extra in new[] { Host, "origin: " + Loopback.Origin + "\r\n", Marker,
@@ -123,8 +179,9 @@ namespace TradeDashboard
                 Check(!Request("POST /api/fail", Local, 500).Contains("fixture-private-detail"), "Callback error leaked");
                 Check(calls == 6, "Unexpected API callback count");
             }
-            using (var next = new Loopback(assets, Api)) next.Start();
-            Console.WriteLine("Loopback tests passed: " + count + " HTTP requests, exclusivity and port release.");
+            CheckHandoff(assets);
+            CheckRetry(assets);
+            Console.WriteLine("Loopback tests passed: " + count + " HTTP requests, exclusive binding, startup retries and child restart.");
             return 0;
         }
     }

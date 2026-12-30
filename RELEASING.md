@@ -12,16 +12,18 @@ node --test "tests/*.test.cjs"
 Get-FileHash -Algorithm SHA256 -LiteralPath ".\dist\NokiTrader.exe"
 ```
 
-The desktop tests briefly bind 127.0.0.1 port 47853. Exit any running Noki Trader tray process before testing. The build embeds an allowlisted ZIP and application icon in `dist\NokiTrader.exe`. Runtime files and both browser connectors are extracted on launch into the user's local app-data directory. Do not commit extracted files, the per-run connector proof, user backups, or compiled executables.
+The isolated HTTP and update tests use 127.0.0.1 port 47863. The production EXE lifecycle check briefly binds port 47853. Exit any running Noki Trader tray process before testing. The build embeds an allowlisted ZIP and application icon in `dist\NokiTrader.exe`. Runtime files and both browser connectors are extracted on launch into the user's local app-data directory. Do not commit extracted files, the per-run connector proof, user backups, or compiled executables.
 
-The build runs `desktop/Test-Lifecycle.ps1` on the actual EXE. This starts the Windows message loop with an invisible tray icon, checks for the isolated connector folder, requests shutdown, and requires exit code 0. To repeat the check on a verified download, run `./desktop/Test-Lifecycle.ps1 -Executable ./dist/NokiTrader.exe` with the appropriate file path.
+The build also compiles a temporary `UPDATE_TESTS` variant for `desktop/Test-Update.ps1`. It simulates an older version passing the dashboard listener to the updater after serving HTTP requests. The test checks the executable swap, startup acknowledgement, browser launch request, backup and helper cleanup in a temporary directory. Browser launch is simulated. The test variant is never distributed.
+
+The build runs `desktop/Test-Lifecycle.ps1` on the actual EXE. This starts the Windows message loop with an invisible tray icon, checks for the isolated connector folder and startup preference, requests shutdown, and requires exit code 0. To repeat the check on a verified download, run `./desktop/Test-Lifecycle.ps1 -Executable ./dist/NokiTrader.exe` with the appropriate file path.
 
 Check the browser with a separate test profile. The executable supports `--test-host` for an isolated temporary connector folder, without launching a browser, showing tray controls or contacting the updater. Only the test host accepts the local shutdown test command. On that host, browser and folder launch requests are dry runs. Check the `Connector` folder in Chrome or Edge and the `Firefox/manifest.json` file in Firefox. The application's real login and live search behavior must be verified separately from fixtures.
 
 ## Publish
 
 1. Increase the three-part `version` in `manifest.json` and commit the project changes to `main`. This version also sets the Windows file version.
-2. On GitHub choose **Actions → Release Noki Trader → Run workflow** on main. Alternatively push an exact matching tag such as `v0.3.1`. Use one trigger per release.
+2. On GitHub choose **Actions → Release Noki Trader → Run workflow** on main. Alternatively push an exact matching tag such as `v0.4.3`. Use one trigger per release.
 3. Verify the Windows job builds successfully, tests pass and the release contains `NokiTrader.exe` and `SHA256SUMS.txt`. Compare the uploaded executable's size and SHA-256 digest to the checksum and GitHub asset metadata.
 4. Share the [stable download link](https://github.com/PyNoki/Noki-Trader/releases/latest/download/NokiTrader.exe). The app uses the public repository in `channel.json`. It ignores drafts and prereleases. The channel contains no credentials.
 

@@ -118,10 +118,10 @@ namespace TradeDashboard
 
         // Repository redirects are never followed. Only a validated download URL
         // can redirect to GitHub's asset storage, with no cookies or credentials.
-        private static async Task Fetch(Uri address, Stream destination, int expected)
+        private static async Task Fetch(Uri address, Stream destination, int expected, Action<int> progress = null, bool startup = false)
         {
             bool asset = expected > 0;
-            using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(asset ? 120 : 20)))
+            using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(asset ? 120 : startup ? 5 : 20)))
             using (var http = new HttpClient(new HttpClientHandler {
                 AllowAutoRedirect = false, UseCookies = false, UseDefaultCredentials = false,
                 SslProtocols = SslProtocols.Tls12
@@ -148,12 +148,17 @@ namespace TradeDashboard
                         using (var input = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
                         {
                             byte[] buffer = new byte[65536];
-                            int total = 0, count;
+                            int total = 0, count, reported = -1;
                             while ((count = await input.ReadAsync(buffer, 0, buffer.Length, timeout.Token).ConfigureAwait(false)) > 0)
                             {
                                 total += count;
                                 Require(total <= limit, "Download exceeds its permitted size.");
                                 await destination.WriteAsync(buffer, 0, count, timeout.Token).ConfigureAwait(false);
+                                if (asset && progress != null)
+                                {
+                                    int percent = (int)(total * 100L / expected);
+                                    if (percent != reported) progress(reported = percent);
+                                }
                             }
                             Require(!asset || total == expected, "Incomplete download.");
                             return;
@@ -163,13 +168,13 @@ namespace TradeDashboard
             }
         }
 
-        internal static async Task<Release> CheckAsync(string channelJson)
+        internal static async Task<Release> CheckAsync(string channelJson, bool startup = false)
         {
             string repo = Repository(channelJson);
             Version installed = ProductVersion(Self);
             using (var data = new MemoryStream())
             {
-                await Fetch(new Uri("https://api.github.com/repos/" + repo + "/releases/latest"), data, 0).ConfigureAwait(false);
+                await Fetch(new Uri("https://api.github.com/repos/" + repo + "/releases/latest"), data, 0, null, startup).ConfigureAwait(false);
                 return Parse(Encoding.UTF8.GetString(data.ToArray()), repo, installed);
             }
         }
@@ -207,7 +212,8 @@ namespace TradeDashboard
         private static Process Start(string path, string arguments)
         {
             var process = Process.Start(new ProcessStartInfo(path, arguments) {
-                WorkingDirectory = Path.GetDirectoryName(path), UseShellExecute = false
+                // .NET Framework's direct launch can pass a live socket to the helper.
+                WorkingDirectory = Path.GetDirectoryName(path), UseShellExecute = true
             });
             if (process == null) throw new InvalidOperationException("The update process did not start.");
             return process;
@@ -215,7 +221,7 @@ namespace TradeDashboard
 
         // Call only after consent. The UI must exit once the verified child confirms
         // it has opened a handle to this process. No path is supplied by a command line.
-        internal static async Task StageAndLaunchAsync(Release release)
+        internal static async Task StageAndLaunchAsync(Release release, Action<string, int> progress)
         {
             Require(release != null && Path.GetFileName(Self) == FileName && !new Uri(Self).IsUnc,
                 "Use an installed local copy named " + FileName + " to update.");
@@ -229,7 +235,8 @@ namespace TradeDashboard
                 using (var output = new FileStream(stage, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
                     created = true;
-                    await Fetch(release.Download, output, release.Size).ConfigureAwait(false);
+                    await Fetch(release.Download, output, release.Size, n => progress("downloading", n)).ConfigureAwait(false);
+                    progress("verifying", -1);
                     output.Flush(true);
                 }
                 // Protect the verified file against replacement until the child starts.
@@ -237,6 +244,7 @@ namespace TradeDashboard
                 using (var self = Process.GetCurrentProcess())
                 {
                     Verify(stage, release.Digest, release.Size, version);
+                    progress("installing", -1);
                     bool fresh;
                     using (var ready = new EventWaitHandle(false, EventResetMode.ManualReset, EventPrefix + id, out fresh))
                     {
@@ -291,7 +299,7 @@ namespace TradeDashboard
             return false;
         }
 
-        private static void Apply(string[] args)
+        private static void Apply(string[] args, bool resumed, Action<bool> showProgress)
         {
             int pid;
             string id;
@@ -306,8 +314,22 @@ namespace TradeDashboard
             {
                 Require(string.Equals(parent.MainModule.FileName, target, StringComparison.OrdinalIgnoreCase) &&
                     FileHash(Self) == digest && ProductVersion(Self) > ProductVersion(target), "Unexpected installation or update.");
+                // Through 0.4.2, this process may have inherited the parent's listener.
+                // Keep it alive until the old app has seen the ready signal, then exit
+                // to release the port. The clean helper repeats all checks and owns
+                // the exchange, startup acknowledgement and rollback.
+                if (!resumed && ProductVersion(target) < new Version(0, 4, 3))
+                {
+                    using (var clean = Start(Self, "--resume-update " + args[1] + " " + digest))
+                    {
+                        while (!parent.WaitForExit(100))
+                            if (clean.HasExited) return;
+                    }
+                    return;
+                }
                 if (File.Exists(backup)) ProductVersion(backup);
                 original = FileHash(target);
+                if (showProgress != null) showProgress(true);
                 ready.Set();
                 // v0.3.0 and v0.3.1 can show a misleading startup dialog on exit.
                 // Give the user time to dismiss it before replacing the old file.
@@ -338,7 +360,8 @@ namespace TradeDashboard
                     using (var child = Start(target, "--finish-update " + id))
                     {
                         canRestore = false;
-                        if (WaitForSignal(child, started, 30000)) return;
+                        if (showProgress != null) showProgress(false);
+                        if (WaitForSignal(child, started, 210000)) return;
                         canRestore = child.HasExited;
                         throw new InvalidOperationException(canRestore ? "The new version failed to start." :
                             "Startup was not confirmed. The previous copy is NokiTrader.previous.exe.");
@@ -389,17 +412,23 @@ namespace TradeDashboard
             catch (WaitHandleCannotBeOpenedException) { }
         }
 
-        internal static bool HandleUpdate(string[] args)
+        internal static bool HandleUpdate(string[] args, Action<bool> showProgress = null)
         {
             if (args.Length == 0) return false;
             if (args[0] == "--finish-update") return !Finishing(args, Self);
-            if (args[0] != "--apply-update") return false;
-            try { Apply(args); }
+            bool resumed = args[0] == "--resume-update";
+            if (!resumed && args[0] != "--apply-update") return false;
+            if (resumed) args[0] = "--apply-update";
+            try { Apply(args, resumed, showProgress); }
             catch (Exception error)
             {
                 Environment.ExitCode = 1;
+#if UPDATE_TESTS
+                Console.Error.WriteLine(error);
+#else
                 MessageBox.Show(error.Message + "\nCheck your installation folder before retrying.", Product,
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
+#endif
             }
             return true;
         }

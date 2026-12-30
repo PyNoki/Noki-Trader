@@ -150,9 +150,10 @@
   <div class="installLine flex"><span>Installed <strong id="installed"></strong></span><a class="quiet push btn" id="releases" target="_blank" rel="noopener noreferrer" hidden>Releases ↗</a></div>
   <section id="windowsUpdates" hidden>
     <p id="appStatus" role="status">Checking the desktop app…</p>
+    <progress id="appProgress" aria-label="Update progress" max="100" hidden></progress>
     <div class="flex updateButtons"><button id="checkDesktop">Check for updates</button><button id="applyDesktop" class="accent" hidden>Install &amp; restart</button></div>
-    <p class="hint">Windows will ask before installing. Keep NokiTrader.exe in a writable folder. Updates keep your saved searches.</p>
-    <label class="check"><input type="checkbox" id="dailyDesktop" checked> Check for new releases once a day</label>
+    <p class="hint">Confirm the update in Noki Trader. Your dashboard will reopen automatically. Saved searches stay in this browser.</p>
+    <label class="check"><input type="checkbox" id="startupDesktop"> Check for updates when Noki Trader starts</label>
   </section>
   <section id="extensionUpdates">
   <label>GitHub release source<input id="repository" placeholder="owner/project" spellcheck="false" autocomplete="off" maxlength="250"></label>

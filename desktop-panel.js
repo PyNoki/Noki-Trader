@@ -89,8 +89,7 @@
   };
   $('extensionUpdates').hidden=true;
   $('windowsUpdates').hidden=false;
-  $('dailyDesktop').checked=localStorage.getItem('noki:daily')!=='off';
-  $('dailyDesktop').onchange=()=>localStorage.setItem('noki:daily',$('dailyDesktop').checked?'on':'off');
+  $('startupDesktop').onchange=()=>request($('startupDesktop').checked?'startupOn':'startupOff').catch(problem);
   $('releases').href='https://github.com/PyNoki/Noki-Trader/releases/latest';
   $('releases').hidden=false;
   $('version').onclick=()=>{
@@ -108,11 +107,31 @@
     label('installed','v'+app.version);
     const working=['checking','updating'].includes(app.status);
     $('checkDesktop').disabled=working;
+    $('startupDesktop').checked=!!app.startupCheck;
+    $('startupDesktop').disabled=working;
+    const meter=$('appProgress');
+    meter.hidden=!working;
+    const determinate=app.phase==='downloading' && Number.isInteger(app.percent) && app.percent>=0;
+    if(determinate)meter.value=app.percent;
+    else if(working)meter.removeAttribute('value');
     $('applyDesktop').hidden=!app.latest||working;
-    label('appStatus',app.error || (working?(app.status==='checking'?'Checking GitHub Releases…':'Waiting for the Windows updater…'):
-      app.latest?'Noki Trader '+app.latest+' is available.':app.status==='checked'?'Noki Trader is up to date.':'Updates come from PyNoki/Noki-Trader on GitHub.'));
+    const messages={
+      checking:'Checking GitHub Releases…',
+      confirming:'Confirm the update in the Noki Trader window.',
+      downloading:'Downloading Noki Trader'+(determinate?' · '+app.percent+'%':'…'),
+      verifying:'Verifying the download…',
+      installing:'Installing the update. Your dashboard will reopen automatically.',
+      updated:'Update installed. Your dashboard is ready.',
+      checked:'Noki Trader is up to date.'
+    };
+    label('appStatus',app.error || (!working && app.latest?'Noki Trader '+app.latest+' is available.':
+      messages[app.phase] || 'Updates come from PyNoki/Noki-Trader on GitHub.'));
     showConnector();
-    if(working)timer=setTimeout(()=>poll().catch(()=>label('appStatus','Restarting Noki Trader. Open the new dashboard when ready.')),1200);
+    if(working)timer=setTimeout(()=>poll().catch(()=>{
+      meter.hidden=true;
+      label('appStatus',app.status==='updating'?'Follow the update in Noki Trader. Your browser will reopen when it’s ready.':
+        'Could not reach Noki Trader. Start the app and refresh this page.');
+    }),650);
   }
   async function poll(){
     clearTimeout(timer);
@@ -123,7 +142,7 @@
     if(verb==='update'&&active())throw Error('Use Stop all before updating.');
     checking=true;
     try{
-      if(verb==='check')localStorage.setItem('noki:lastCheck',String(Date.now()));
+      clearTimeout(timer);
       await desktop.host(verb);
       await new Promise(resolve=>setTimeout(resolve,300));
       await poll();
@@ -133,8 +152,7 @@
   $('applyDesktop').onclick=()=>request('update').catch(problem);
   showConnector();
   poll().then(()=>{
-    if($('dailyDesktop').checked && Date.now()-Number(localStorage.getItem('noki:lastCheck')||0)>86400000) {
-      return request('check');
-    }
+    // Import an older opt-out once, without overwriting an explicit tray choice.
+    if(app.startupConfigured===false && localStorage.getItem('noki:daily')==='off')return request('startupOff');
   }).catch(()=>label('connectionText','Start NokiTrader.exe and refresh this browser page.'));
 })();

@@ -9,7 +9,7 @@ A local Windows dashboard for managing Path of Exile 2 Trade searches in Chrome,
 ## First launch
 
 1. Save `NokiTrader.exe` in a writable folder on your Windows PC. Keep its filename for in-place updates. The executable is unsigned. Download it from this repository and compare its SHA-256 hash with the release checksum.
-2. Run the EXE. It opens [the local dashboard](http://127.0.0.1:47853/) in your default browser and adds a tray icon. If you normally trade in another profile, open that address there. You can paste links, save presets and edit prices immediately.
+2. Run the EXE. A small status window appears on the taskbar and adds a tray icon. When the app is ready, it opens [the local dashboard](http://127.0.0.1:47853/) in your default browser. If you normally trade in another profile, open that address there. You can paste links, save presets and edit prices immediately.
 3. Choose the browser you use for Trade in **Connect PoE 2 Trade**. You can reopen this guide later with **Browser setup**. The browser buttons copy the setup address. If the browser is installed in a custom location, open it manually.
    - **Chrome** or **Edge** — paste the copied address into a new tab and press Enter. Turn on **Developer mode** and click **Load unpacked**. Select the folder shown by the dashboard, `%LOCALAPPDATA%\NokiTrader\Connector`.
    - **Firefox** — the button opens **This Firefox**. If needed, paste `about:debugging#/runtime/this-firefox` into a new tab. Click **Load Temporary Add-on…** and select `%LOCALAPPDATA%\NokiTrader\Firefox\manifest.json`. Firefox [removes temporary add-ons on restart](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/). Export your presets before closing Firefox and load the file again after restarting.
@@ -64,7 +64,13 @@ Grabber coordinates travel across same-origin tabs and frames within one browser
 
 ## Updates and data
 
-Select the version number in the header for **Check for updates**, **Install & restart**, and JSON backup controls. You can also check from the tray. Automatic checks use the latest public GitHub release when the dashboard opens, at most once a day. A Windows prompt requests approval before installing an update. The updater verifies the release URL, SHA-256 digest, product and version, keeps the previous executable and checks the new app's startup. A failed start can leave an inactive update file beside the restored program.
+Click the tray icon to show Noki Trader. Double-click to open the dashboard. Closing or minimizing the status window leaves the app running. Use **Exit** on the tray menu to quit. If the icon is under the **^** arrow by the clock, use **Tray settings** in the status window to choose which icons Windows shows.
+
+Noki Trader checks GitHub at startup by default. Change **Check for updates on startup** in the status window or use the version number on the dashboard for the same setting and JSON backups. An unavailable update service will not prevent your dashboard from opening. When an update is available, choose **Install & restart** or **Open dashboard** to continue with the installed version.
+
+The status window shows download progress, verification and installation. The updater verifies the release URL, SHA-256 digest, product and version, then keeps the previous executable as `NokiTrader.previous.exe`. Once the updated app is serving the dashboard it opens your default browser automatically. If startup fails, the updater can restore the previous executable.
+
+If an older update stopped with a socket error, exit any remaining Noki Trader copies and replace `NokiTrader.exe` with the [latest download](https://github.com/PyNoki/Noki-Trader/releases/latest/download/NokiTrader.exe). Keep the same browser profile and connector. If another application is using port 47853, close that application before reopening Noki Trader.
 
 Stop searches before updating. If a newer browser connector is included, use **Refresh connector** or the browser's extension reload button and refresh Trade pages. Keep the connector installed at the same path. Presets are saved locally per browser profile. Restore merges missing searches without starting them and applies filter preferences only to an empty watchlist.
 

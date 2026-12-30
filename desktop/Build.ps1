@@ -98,18 +98,29 @@ function New-NokiPayload([string]$Path) {
 }
 
 function New-NokiIcon([string]$Path) {
-    $png = [IO.File]::ReadAllBytes((Join-Path $root $manifest.icons.'128'))
-    if ($png.Length -lt 24 -or
-        [BitConverter]::ToString($png, 0, 24) -ne '89-50-4E-47-0D-0A-1A-0A-00-00-00-0D-49-48-44-52-00-00-00-80-00-00-00-80') {
-        throw 'The program icon must be a 128 by 128 PNG.'
-    }
-    # ICONDIR and a single 32-bit ICONDIRENTRY pointing at the PNG at byte 22.
+    # Include the notification area and taskbar sizes directly in the executable.
+    $sizes = @(16, 32, 48, 128)
+    $offset = 6 + 16 * $sizes.Count
+    $images = @{}
     $writer = [IO.BinaryWriter]::new([IO.File]::Create($Path))
     try {
-        $writer.Write([byte[]]@(0,0,1,0,1,0,128,128,0,0,1,0,32,0))
-        $writer.Write([int]$png.Length)
-        $writer.Write([int]22)
-        $writer.Write($png)
+        $writer.Write([byte[]]@(0,0,1,0,$sizes.Count,0))
+        foreach ($size in $sizes) {
+            $name = $size.ToString()
+            $png = [IO.File]::ReadAllBytes((Join-Path $root $manifest.icons.$name))
+            if ($png.Length -lt 24 -or
+                [BitConverter]::ToString($png, 0, 16) -ne '89-50-4E-47-0D-0A-1A-0A-00-00-00-0D-49-48-44-52' -or
+                [Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($png, 16)) -ne $size -or
+                [Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($png, 20)) -ne $size) {
+                throw "Invalid program icon at size $size."
+            }
+            $images[$size] = $png
+            $writer.Write([byte[]]@($size,$size,0,0,1,0,32,0))
+            $writer.Write([int]$png.Length)
+            $writer.Write([int]$offset)
+            $offset += $png.Length
+        }
+        foreach ($size in $sizes) { $writer.Write([byte[]]$images[$size]) }
     } finally {
         $writer.Dispose()
     }
@@ -143,13 +154,14 @@ using System.Reflection;
 [assembly: AssemblyFileVersion("$fileVersion")]
 [assembly: AssemblyInformationalVersion("$version")]
 "@)
-    Invoke-NokiCompiler @(
-        '/target:winexe', '/main:TradeDashboard.Program', "/out:$exe",
+    $application = @(
+        '/target:winexe', '/main:TradeDashboard.Program',
         "/win32icon:$iconPath", "/resource:$zipPath,payload.zip",
         $assemblyInfo, (Join-Path $PSScriptRoot 'Program.cs'),
         (Join-Path $PSScriptRoot 'Loopback.cs'), (Join-Path $PSScriptRoot 'Releases.cs'),
-        (Join-Path $PSScriptRoot 'BrowserSetup.cs')
+        (Join-Path $PSScriptRoot 'BrowserSetup.cs'), (Join-Path $PSScriptRoot 'TraderPanel.cs')
     )
+    Invoke-NokiCompiler (@("/out:$exe") + $application)
     $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
     if ($info.FileVersion -ne $fileVersion -or $info.ProductName -ne 'Noki Trader') {
         throw 'Incorrect file version or product metadata.'
@@ -166,6 +178,9 @@ using System.Reflection;
             & $testExe
             if ($LASTEXITCODE -ne 0) { throw "$suite tests failed ($LASTEXITCODE)." }
         }
+        $updateTest = Join-Path $work 'UpdateTests.exe'
+        Invoke-NokiCompiler (@('/define:UPDATE_TESTS', "/out:$updateTest") + $application)
+        & (Join-Path $PSScriptRoot 'Test-Update.ps1') -Executable $updateTest
         & (Join-Path $PSScriptRoot 'Test-Lifecycle.ps1') -Executable $exe
     }
 
@@ -174,7 +189,7 @@ using System.Reflection;
     Write-Host "Built Noki Trader $version at $OutputPath"
 } finally {
     # Only the named compiler inputs and outputs in this run's private staging folder.
-    foreach ($file in 'payload.zip', 'NokiTrader.ico', 'Version.cs', 'NokiTrader.exe', 'ReleaseTests.exe', 'LoopbackTests.exe', 'BrowserSetupTests.exe') {
+    foreach ($file in 'payload.zip', 'NokiTrader.ico', 'Version.cs', 'NokiTrader.exe', 'ReleaseTests.exe', 'LoopbackTests.exe', 'BrowserSetupTests.exe', 'UpdateTests.exe') {
         [IO.File]::Delete((Join-Path $work $file))
     }
     [IO.Directory]::Delete($work)

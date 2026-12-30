@@ -17,12 +17,14 @@ const agents = {
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
 // Run the desktop panel with a simulated host and clipboard. No native requests.
-async function panel(current, { connected = false, denied = false } = {}) {
+async function panel(current, { connected = false, denied = false, state = {}, daily = null, active = false } = {}) {
+  const hostState = { ...app, ...state };
+  const pending = [];
   const elements = new Map(), commands = [], copies = [], errors = [];
   function $(id) {
     if (!elements.has(id)) elements.set(id, {
       classList: { toggle() {} }, setAttribute(key, value) { this[key] = value; },
-      focus() {}, select() { this.selected = true; },
+      removeAttribute(key) { delete this[key]; }, focus() {}, select() { this.selected = true; },
     });
     return elements.get(id);
   }
@@ -30,7 +32,11 @@ async function panel(current, { connected = false, denied = false } = {}) {
     version: app.version, wasLinked: connected,
     async host(verb) {
       commands.push(verb);
-      return verb === 'state' ? { ...app } : { ok: true };
+      if (verb === 'startupOn' || verb === 'startupOff') {
+        hostState.startupCheck = verb === 'startupOn';
+        hostState.startupConfigured = true;
+      }
+      return verb === 'state' ? { ...hostState } : { ok: true };
     },
   };
   vm.runInNewContext(source, {
@@ -39,12 +45,13 @@ async function panel(current, { connected = false, denied = false } = {}) {
       if (denied) throw Error('Clipboard permission denied');
       copies.push(text);
     } } },
-    localStorage: { getItem: key => key === 'noki:daily' ? 'off' : null },
-    window: new EventTarget(), s: { queue: [], slots: {} }, clearTimeout,
+    localStorage: { getItem: key => key === 'noki:daily' ? daily : null },
+    window: new EventTarget(), s: { queue: active ? ['next'] : [], slots: {} }, clearTimeout,
+    setTimeout(fn, ms) { if (ms === 300) queueMicrotask(fn); else pending.push(fn); },
     toast() {}, problem(error) { errors.push(error.message); },
   });
   await settle();
-  assert.deepEqual(commands, ['state'], 'setup must not launch a browser on page load');
+  assert.deepEqual(commands, daily === 'off' && state.startupConfigured === false ? ['state', 'startupOff', 'state'] : ['state'], 'setup must not launch a browser on page load');
   assert.deepEqual(copies, [], 'setup must not write to the clipboard on page load');
   commands.length = 0;
   async function click(id) {
@@ -52,7 +59,7 @@ async function panel(current, { connected = false, denied = false } = {}) {
     await settle();
     assert.deepEqual(errors, []);
   }
-  return { $, click, commands, copies };
+  return { $, click, commands, copies, hostState, pending, errors };
 }
 
 for (const [name, address] of [
@@ -119,4 +126,52 @@ test('clipboard denial selects the address and connector path for manual copying
   await click('copyFolder');
   assert.equal($('connectorPath').selected, true);
   assert.deepEqual(copies, []);
+});
+
+test('the EXE owns startup checks and an older opt-out migrates only once', async () => {
+  const { $, commands, hostState } = await panel('edge', {
+    state: { startupConfigured: false, startupCheck: true }, daily: 'off'
+  });
+  assert.equal($('startupDesktop').checked, false);
+  assert.equal(hostState.startupConfigured, true);
+  $('startupDesktop').checked = true;
+  await $('startupDesktop').onchange();
+  assert.deepEqual(commands, ['startupOn', 'state']);
+  assert.equal(hostState.startupCheck, true);
+  const next = await panel('edge', { state: hostState, daily: 'off' });
+  assert.equal(next.$('startupDesktop').checked, true);
+});
+
+test('the dashboard follows update progress through verification and restart', async () => {
+  const { $, hostState, pending } = await panel('chrome', {
+    state: { status: 'updating', phase: 'downloading', percent: 61, latest: '0.4.3' }
+  });
+  assert.equal($('checkDesktop').disabled, true);
+  assert.equal($('applyDesktop').hidden, true);
+  assert.equal($('appProgress').hidden, false);
+  assert.equal($('appProgress').value, 61);
+  assert.match($('appStatus').textContent, /61%/);
+  hostState.phase = 'verifying';
+  await pending.shift()();
+  assert.equal($('appProgress').value, undefined);
+  assert.match($('appStatus').textContent, /Verifying/);
+  hostState.phase = 'installing';
+  await pending.shift()();
+  assert.match($('appStatus').textContent, /reopen automatically/);
+  Object.assign(hostState, { status: 'updated', phase: 'updated', latest: null, version: '0.4.3' });
+  await pending.shift()();
+  assert.equal($('appProgress').hidden, true);
+  assert.equal($('checkDesktop').disabled, false);
+  assert.equal($('installed').textContent, 'v0.4.3');
+  assert.equal(pending.length, 0);
+});
+
+test('the dashboard rejects an update while a search is queued', async () => {
+  const { $, commands, errors } = await panel('firefox', {
+    active: true, state: { status: 'checked', phase: 'checked', latest: '0.4.3' }
+  });
+  assert.equal($('applyDesktop').hidden, false);
+  await $('applyDesktop').onclick();
+  assert.deepEqual(commands, []);
+  assert.deepEqual(errors, ['Use Stop all before updating.']);
 });
