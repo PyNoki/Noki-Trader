@@ -1060,3 +1060,196 @@ test('replacement child documents need fresh live status before inheriting an ar
   assert.equal(live.slots[ids[0]].status,'live');
   assert.equal(live.slots[ids[0]].linkedArm,true);
 });
+
+test('100 concurrent packed searches prepare on start, arm only when live and batch counters per document',async()=>{
+  const b=browser({packed:true});
+  b.chrome.storage.local.data.saved.settings.cap=100;
+  b.chrome.storage.local.data.saved.armOnStart=true;
+  const {first,dash,ids}=await prepare(b,100);
+  for (let i=0;i<100;i++){
+    if (i) await b.advance(5000);
+    assert.equal(b.frames.size,i+1);
+    const frame=[...b.frames.values()][i];
+    const hello=(await b.child(frame,{type:'hello'})).value;
+    assert.equal(hello.prepare,true);
+    assert.equal(hello.armed,false);
+    assert.equal(hello.armSince,start);
+    await b.child(frame,{type:'controlReady'});
+    const config=()=>b.messages.findLast(m=>m.type==='config' && m.options.documentId===frame.documentId).cfg;
+    assert.equal(config().prepare,true);
+    assert.equal(config().armed,false);
+    await b.child(frame,{type:'feed',report:{status:'live',passed:1}});
+    assert.equal(config().prepare,false);
+    assert.equal(config().armed,true);
+  }
+  assert.equal(b.now(),start+495000);
+  assert.equal(b.searches().length,1);
+  assert.equal(b.messages.filter(m=>m.type==='liveControl' && m.target).length,100);
+  assert.deepEqual(b.removed,[]);
+  const frames=[...b.frames.values()];
+  b.chrome.alarms.onAlarm.emit({name:'noki-lease'});
+  await settle();
+  const session=b.chrome.storage.session, save=session.set.bind(session);
+  let writes=0;
+  session.set=async data=>{writes++;return save(data);};
+  await Promise.all(frames.map(f=>b.child(f,{...grabber(0),armSince:start})));
+  const live=await b.state(dash);
+  assert.equal(writes,1);
+  assert.equal(live.armed,true);
+  assert.deepEqual(live.queue,[]);
+  assert(ids.every(id=>live.slots[id].linkedArm && live.slots[id].grabberAt===b.now()));
+  writes=0;
+  for(const n of [2,3,4]){
+    await Promise.all(frames.map(f=>b.child(f,{type:'feed',report:{status:'live',passed:n,skipped:n+1}})));
+  }
+  assert.equal(writes,0);
+  const latest=await b.state(dash);
+  assert.equal(writes,1);
+  assert(ids.every(id=>latest.slots[id].passed===4 && latest.slots[id].skipped===5));
+  const deadline=b.now()+12000;
+  await b.child(frames[0],grabber(deadline));
+  assert.equal(session.data.runtime.travelUntil,deadline,'first cooldown is immediate');
+  await b.advance(50);
+  writes=0;
+  await Promise.all(frames.map(f=>b.child(f,grabber(deadline))));
+  assert.equal(writes,0,'duplicate cooldown acknowledgements can be batched');
+  const synced=await b.state(dash);
+  assert.equal(writes,1);
+  assert.equal(synced.travelUntil,deadline);
+  await b.child(frames[1],grabber(deadline+2000));
+  assert.equal(session.data.runtime.travelUntil,deadline+2000,'extensions are immediate');
+  b.messages.length=0;
+  await b.call(dash,{type:'stopAll'});
+  assert(b.messages.slice(0,100).every(m=>m.type==='config' && !m.cfg.armed && !m.cfg.prepare));
+  assert.equal(new Set(b.messages.slice(0,100).map(m=>m.options.documentId)).size,100);
+  assert.equal(b.messages.filter(m=>m.type==='hostPing').length,1);
+  assert.deepEqual(b.removed,[first.id]);
+  assert.equal(b.chrome.storage.local.data.saved.armOnStart,true);
+  assert(!('armed' in b.chrome.storage.local.data.saved));
+  assert.equal(b.chrome.storage.session.data.runtime.armed,false);
+});
+
+test('an expired or previous-generation reply cannot keep an armed search linked',async()=>{
+  const b=browser({packed:true}),{dash,ids}=await prepare(b,1);
+  const [frame]=b.frames.values();
+  await connectChild(b,frame);
+  await b.call(dash,{type:'arm',on:true,remember:true});
+  await b.child(frame,{...grabber(0),armSince:b.now()});
+  const slot=async()=>(await b.state(dash)).slots[ids[0]];
+  assert.equal((await slot()).linkedArm,true);
+  await b.advance(109999);
+  assert.equal((await slot()).linkedArm,true);
+  await b.advance(1);
+  assert.equal((await slot()).linkedArm,false);
+  await b.call(dash,{type:'arm',on:true,remember:true});
+  assert.equal(b.chrome.storage.local.data.saved.armOnStart,true);
+  await b.child(frame,{...grabber(b.now()+12000),armSince:start});
+  assert(!(await slot()).linkedArm);
+  assert.equal((await b.state(dash)).travelUntil,0);
+  await b.child(frame,{...grabber(0),armSince:b.now()});
+  assert.equal((await slot()).linkedArm,true);
+  await b.call(dash,{type:'arm',on:false});
+  assert.equal(b.chrome.storage.local.data.saved.armOnStart,false);
+  assert(!(await slot()).linkedArm);
+});
+
+test('delayed counters and receipts cannot revive a closed slot or overwrite a new document',async()=>{
+  const b=browser({packed:true}),{dash,ids}=await prepare(b,1);
+  const [frame]=b.frames.values();
+  await connectChild(b,frame);
+  await b.call(dash,{type:'arm',on:true});
+  const counters=()=>b.child(frame,{type:'feed',report:{status:'live',passed:80}});
+  await Promise.all([b.child(frame,{type:'feed',report:{status:'closed'}}),counters(),b.child(frame,grabber(0))]);
+  const closed=(await b.state(dash)).slots[ids[0]];
+  assert.equal(closed.status,'closed');
+  assert(!closed.linkedArm);
+  assert.notEqual(closed.passed,80);
+  await b.child(frame,{type:'feed',report:{status:'live',passed:4}});
+  await Promise.all([b.child(frame,{type:'hello'},{documentId:'new'}),counters(),b.child(frame,grabber(0))]);
+  const waiting=(await b.state(dash)).slots[ids[0]];
+  assert.equal(waiting.status,'waiting');
+  assert(!waiting.linkedArm);
+  assert.notEqual(waiting.passed,80);
+});
+
+test('rate holds revoke live leases and preparation on waiting searches, even after late replies',async()=>{
+  const b=browser({packed:true}),{dash,first}=await prepare(b,2);
+  await b.call(dash,{type:'arm',on:true});
+  const [a]=b.frames.values();
+  await connectChild(b,a);
+  await b.child(a,grabber(0));
+  await b.advance(5000);
+  const [,c]=b.frames.values();
+  assert.equal((await b.child(c,{type:'hello'})).value.prepare,true);
+  b.chrome.webRequest.onHeadersReceived.emit({tabId:first.id,statusCode:429});
+  await b.child(a,grabber(0));
+  await b.child(c,{type:'controlReady'});
+  const held=await b.state(dash);
+  assert.equal(held.limited,true);
+  assert(Object.values(held.slots).every(slot=>!slot.linkedArm));
+  for (const frame of [a,c]){
+    const cfg=b.messages.findLast(m=>m.type==='config' && m.options.documentId===frame.documentId).cfg;
+    assert.equal(cfg.prepare,false);
+    assert.equal(cfg.armed,false);
+    assert.equal(cfg.until,Number.MAX_SAFE_INTEGER);
+  }
+  assert.equal(b.messages.filter(m=>m.type==='liveControl').length,1);
+});
+
+test('a sleeping or unresponsive shared host holds starts and revokes current leases',async()=>{
+  for(const reason of ['discarded','frozen','noReply']){
+    const b=browser({packed:true}),{dash,first,ids}=await prepare(b,2);
+    const [a]=b.frames.values();
+    await connectChild(b,a);
+    await b.call(dash,{type:'arm',on:true,remember:true});
+    await b.child(a,grabber(0));
+    const send=b.chrome.tabs.sendMessage;
+    if(reason==='noReply'){
+      b.chrome.tabs.sendMessage=(id,msg,options)=>msg.type==='hostPing'?new Promise(()=>{}):send(id,msg,options);
+    }else{
+      first[reason]=true;
+      b.chrome.tabs.onUpdated.emit(first.id,{[reason]:true},first);
+    }
+    const pending=b.state(dash);
+    await settle();
+    await b.advance(2501);
+    const s=await pending;
+    assert.equal(s.held,true);
+    assert.equal(s.armed,false);
+    assert.equal(s.slots[ids[0]].linkedArm,false);
+    assert.equal(s.slots[ids[0]].status,'closed');
+    assert.deepEqual(s.queue,[ids[1]]);
+    assert.equal(s.armOnStart,true);
+    await b.advance(30000);
+    assert.equal(b.frames.size,1);
+  }
+});
+
+test('one stuck hostRemove does not delay disarm or roll back successful closes',async()=>{
+  const b=browser({packed:true}),{dash,ids,first}=await prepare(b,2);
+  const [a]=b.frames.values();
+  await connectChild(b,a);
+  await b.advance(5000);
+  const [,c]=b.frames.values();
+  await connectChild(b,c);
+  await b.call(dash,{type:'arm',on:true,remember:true});
+  const send=b.chrome.tabs.sendMessage;
+  b.chrome.tabs.sendMessage=(id,msg,opts)=>msg.type==='hostRemove' && msg.frameKey===a.frameKey
+    ?new Promise(()=>{}):send(id,msg,opts);
+  const stop=b.call(dash,{type:'stopAll'});
+  await settle();
+  assert.equal(b.chrome.storage.session.data.runtime.armed,false);
+  assert.deepEqual([...b.frames.keys()],[a.frameKey]);
+  await b.advance(2501);
+  await stop;
+  const s=await b.state(dash);
+  assert.equal(s.armed,false);
+  assert.equal(s.held,true);
+  assert.equal(s.armOnStart,true);
+  assert.deepEqual(Object.keys(s.slots),[ids[0]]);
+  assert.match(s.errors[ids[0]],/Stop/i);
+  assert.deepEqual(b.removed,[]);
+  b.chrome.tabs.sendMessage=send;
+  await b.call(dash,{type:'stopAll'});
+  assert.deepEqual(b.removed,[first.id]);
+});

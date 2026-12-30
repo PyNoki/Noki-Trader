@@ -69,7 +69,7 @@
     <section class="panel board">
       <div class="flex tools">
         <label class="search"><i data-icon="search"></i><input id="filter" type="search" placeholder="Find a preset" aria-label="Find a preset"></label>
-        <select id="status" aria-label="Filter presets by status"><option value="">All statuses</option><option value="live">Live</option><option value="queued">Queued</option><option value="starting">Starting</option><option value="check">Needs attention</option><option value="off">Off</option></select>
+        <select id="status" aria-label="Filter presets by status"><option value="">All statuses</option><option value="live">Live</option><option value="unarmed">Not armed</option><option value="queued">Queued</option><option value="starting">Starting</option><option value="check">Needs attention</option><option value="off">Off</option></select>
         <div class="flex push">
           <button id="import" data-cmd="import" title="Save all open PoE 2 search links without closing the originals" data-icon="import" class="quiet">Import tabs</button>
           <button data-cmd="new" data-icon="add" class="new">Add preset</button>
@@ -124,8 +124,10 @@
   <div class="flex"><h2 id="armTitle">Arm Poe Trade Grabber</h2><button type="button" class="icon push quiet" aria-label="Close" data-icon="close" data-cmd="close"></button></div>
   <p>This applies to all live and upcoming searches in this browser session. Each linked page follows your Grabber travel and confirmation preferences.</p>
   <p>In the Grabber settings on Trade, enable <strong>Allow Noki Trader to arm</strong> and choose the cooldown. Only one search can travel during that interval.</p>
+  <label class="check"><input type="checkbox" checked id="armOnStart"> Arm on future starts in this browser</label>
+  <p>Disarm clears this preference. Stop all ends the current session and keeps your choice for the next start.</p>
   <p class="risk">GGG restricts website automation. Automatic travel can risk your account. <a target="_blank" rel="noopener noreferrer" href="https://www.pathofexile.com/legal/terms-of-use-and-privacy-policy">Site terms</a></p>
-  <div class="actions flex"><button class="quiet push" data-cmd="close">Cancel</button><button class="accent" id="armNow" data-cmd="confirmArm">Arm this session</button></div>
+  <div class="actions flex"><button class="quiet push" data-cmd="close">Cancel</button><button class="accent" id="armNow" data-cmd="confirmArm">Arm Grabber</button></div>
 </dialog>
 <dialog id="prefs"><form id="limits">
   <div class="flex"><h2>Search limits</h2><button type="button" class="icon push quiet" aria-label="Close" data-icon="close" data-cmd="close"></button></div>

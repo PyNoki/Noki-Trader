@@ -42,7 +42,15 @@ function toDocument(tab, key, msg, frameId=0) {
     return ext.tabs.sendMessage(tab, {...msg,docNonce:key.slice(6)}, {frameId});
   return ext.tabs.sendMessage(tab, msg, key ? {documentId:key} : {frameId:0});
 }
-const resultConfig = (tab,cfg,key,frame) => toDocument(tab,key,{type:'config',cfg},frame).catch(() => {});
+async function bounded(work,ms=2500) {
+  let timeout;
+  try {
+    return await Promise.race([work,new Promise((_,reject)=>{
+      timeout=setTimeout(()=>reject(Error('Trade host did not respond. Check the Trade tab.')),ms);
+    })]);
+  } finally { clearTimeout(timeout); }
+}
+const resultConfig = (tab,cfg,key,frame) => bounded(toDocument(tab,key,{type:'config',cfg},frame),1300).catch(() => {});
 const compact = async (group) => {
   if (group == null || !canGroup) return;
   const tabs = await ext.tabs.query({groupId: group});
@@ -65,13 +73,18 @@ const newKey=()=>crypto.randomUUID().replaceAll('-','');
 const hubMatch=(s,t)=>!!t && !!s.hub && s.hub.tab===t.id && tabUrl(t)===hubUrl(s.hub.key);
 const slotsFor=(s,tab)=>Object.keys(s.slots).filter(id=>s.slots[id].tab===tab);
 async function hubMessage(hub,type,fields={}) {
-  const answer=await ext.tabs.sendMessage(hub.tab,{type,hostKey:hub.key,...fields},{frameId:0});
+  const answer=await bounded(ext.tabs.sendMessage(hub.tab,{type,hostKey:hub.key,...fields},{frameId:0}));
   if(!answer?.ok)throw Error(answer?.error||'Trade host unavailable. Check the Trade page.');
   return answer;
 }
 async function openPacked(p,s) {
   let hub=s.hub;
-  if(!hubMatch(s,hub&&await readTab(hub.tab))){
+  const current=hub&&await readTab(hub.tab);
+  if(current?.discarded || current?.frozen){
+    suspended(s,current.id);
+    throw Error('Trade tab is sleeping. Check it before resuming.');
+  }
+  if(!hubMatch(s,current)){
     if(Object.values(s.slots).some(slot=>slot.frameKey)) throw Error('Trade host was closed. Check the watchlist.');
     const key=newKey();
     const tab=await ext.tabs.create({windowId:s.windowId,active:false,url:hubUrl(key)});
@@ -94,6 +107,8 @@ async function openPacked(p,s) {
   try{
     await hubMessage(hub,'hostAdd',{frameKey,name:p.name,url:p.liveUrl.slice(0,-5)});
   } catch(err){
+    s.armed=false;
+    s.armSince=0;
     if(!slotsFor(s,hub.tab).length && hubMatch(s,await readTab(hub.tab))){
       await ext.tabs.remove(hub.tab).catch(()=>{});
       delete s.hub;
@@ -101,6 +116,15 @@ async function openPacked(p,s) {
     throw err;
   }
   return {id:hub.tab,frameKey,groupId:null,control:true};
+}
+function suspended(s,tab) {
+  s.held=true;
+  s.armed=false;
+  s.armSince=0;
+  for(const id of slotsFor(s,tab)){
+    Object.assign(s.slots[id],{status:'closed',activateBy:0,linkedArm:false,grabberAt:0});
+    s.errors[id]='Trade tab is unavailable. Check it before resuming.';
+  }
 }
 function lostHub(s,tab,reason) {
   if(s.hub?.tab!==tab)return;
@@ -113,21 +137,28 @@ function lostHub(s,tab,reason) {
   s.armSince=0;
   if(s.queue.length)s.held=true;
 }
-async function closePacked(slot,p,t) {
+async function closeEmptyHost(hub) {
+  if(!hub || tabUrl(await readTab(hub.tab))!==hubUrl(hub.key))return;
+  const check=await hubMessage(hub,'hostPing');
+  if(check.keys?.length===0 && tabUrl(await readTab(hub.tab))===hubUrl(hub.key))await ext.tabs.remove(hub.tab);
+}
+async function closePacked(slot,p,t,bulk) {
   const hub=cache?.hub;
   if(!hub || hub.tab!==t.id || tabUrl(t)!==hubUrl(hub.key))return;
-  if(slot.document)await resultConfig(slot.tab,{managed:true,armed:false,until:Number.MAX_SAFE_INTEGER},slot.document,slot.frameId);
+  if(!bulk)disarmPage(slot);
   await press(slot,p,false);
   await hubMessage(hub,'hostRemove',{frameKey:slot.frameKey});
-  const check=await hubMessage(hub,'hostPing');
-  if(check.keys?.length===0 && tabUrl(await readTab(t.id))===hubUrl(hub.key)){
-    await ext.tabs.remove(t.id);
-  }
+  if(!bulk)await closeEmptyHost(hub);
+}
+function disarmPage(slot) {
+  if(slot.document)resultConfig(slot.tab,{managed:true,prepare:false,armed:false,until:Number.MAX_SAFE_INTEGER},slot.document,slot.frameId);
 }
 function slotConfig(s,slot) {
   const config=E.config(s);
   if(s.auth==='signedOut' || s.held)config.until=Number.MAX_SAFE_INTEGER;
-  config.armed=!!(s.armed && slot.status==='live' && !s.limited && !s.held && s.auth==='signedIn');
+  const allowed=s.armed && !s.limited && !s.held && s.auth!=='signedOut';
+  config.prepare=!!(allowed && ['waiting','connecting'].includes(slot.status));
+  config.armed=!!(allowed && slot.status==='live' && s.auth==='signedIn');
   return config;
 }
 function sendConfig(s,slot) {
@@ -177,13 +208,13 @@ const adapter = {
       throw Error('The browser could not group this search. Check tab group support and try again.');
     }
   },
-  async close(slot,p) {
+  async close(slot,p,bulk=false) {
     const t = await readTab(slot.tab);
     if (!t) return;
-    if(slot.frameKey)return closePacked(slot,p,t);
+    if(slot.frameKey)return closePacked(slot,p,t,bulk);
     // A tab reused by the user is no longer ours. Never close a whole group.
     if (!same(p,tabUrl(t))) { await resultConfig(t.id,{managed:false}); return; }
-    if(slot.document)await resultConfig(slot.tab,{managed:true,armed:false,until:Number.MAX_SAFE_INTEGER},slot.document);
+    if(!bulk)disarmPage(slot);
     await press(slot,p,false);
     const after=await readTab(t.id);
     if (!after || !same(p,tabUrl(after))) return;
@@ -212,16 +243,26 @@ function schedule(s) {
   // If Chromium suspends the worker it can start late, never in a burst.
   ext.alarms.create('trade-start',{when:Math.max(due,Date.now()+30000)});
 }
-const durable = s => (({presets,settings,limited,retryAt,nextAt,pressureUntil}) =>
-  ({presets,settings,limited,retryAt,nextAt,pressureUntil}))(s);
+const durable = s => (({presets,settings,limited,retryAt,nextAt,pressureUntil,armOnStart}) =>
+  ({presets,settings,limited,retryAt,nextAt,pressureUntil,armOnStart}))(s);
+function sessionState(s) {
+  const runtime={...s};
+  for (const k in durable(s)) delete runtime[k];
+  return runtime;
+}
+function expireLinks(s) {
+  const now=Date.now();
+  for(const slot of Object.values(s.slots)){
+    if(slot.linkedArm && (!slot.grabberAt || now-slot.grabberAt>=110000 || !slotConfig(s,slot).armed))slot.linkedArm=false;
+  }
+}
 // Keep document IDs and isolated-world nonces out of dashboard messages.
 function dashboardState(s) {
   const slots = Object.fromEntries(Object.entries(s.slots).map(([id,{document,frameKey,frameId,...rest}])=>[id,rest]));
   const {hub,...state}=s;
   return {...state,slots};
 }
-// Large watchlists can produce many reports in the same instant. Decisions
-// and per-document commands run immediately. Only coalesce dashboard repaints.
+// Large watchlists can produce many reports in the same instant.
 let paintTimer;
 function publish() {
   clearTimeout(paintTimer);
@@ -232,15 +273,42 @@ function publish() {
     try{port.postMessage(snapshot);}catch{}
   }
 }
-function enqueue(operation) {
+// Counters are cumulative. Keep the latest counter and lease receipt per
+// document. Flush before other operations. Rate and travel holds bypass this.
+let reports=new Map(), reportTimer, badge;
+function flushReports() {
+  if(!reports.size)return;
+  const pending=reports;
+  reports=new Map();
+  clearTimeout(reportTimer);
+  reportTimer=0;
+  transaction(async s=>{
+    const reads=new Map();
+    for(const {id,c,sender,at} of pending.values()){
+      const slot=s.slots[id];
+      if(!slot || slot.document!==documentKey(sender,c) ||
+          (slot.status!=='live' && !(c.type==='feed' && slot.status==='connecting')))continue;
+      if(!reads.has(sender.tab.id))reads.set(sender.tab.id,readTab(sender.tab.id));
+      await content(s,c,sender,at,await reads.get(sender.tab.id));
+    }
+  },true).catch(()=>{});
+}
+function enqueue(operation,telemetry=false) {
+  flushReports();
+  return transaction(operation,telemetry);
+}
+function transaction(operation,telemetry=false) {
   const work = serial.then(async () => {
     const prev = await state();
-    const s = structuredClone(prev);
+    // Reports can change runtime, rate and authorisation flags, never presets.
+    const s = telemetry ? {...prev,...structuredClone(sessionState(prev))} : structuredClone(prev);
+    expireLinks(s);
     const value = await operation(s);
+    expireLinks(s);
     const saved = durable(s);
-    const runtime = {...s};
-    for (const k in saved) delete runtime[k];
-    const changed = JSON.stringify(durable(prev)) !== JSON.stringify(saved);
+    const runtime = sessionState(s);
+    const changed = telemetry ? prev.limited!==s.limited || prev.retryAt!==s.retryAt :
+      JSON.stringify(durable(prev)) !== JSON.stringify(saved);
     const runtimeChanged = (!!prev.hub!==!!s.hub) || Object.keys(runtime).some(k => JSON.stringify(prev[k]) !== JSON.stringify(s[k]));
     if (changed) await ext.storage.local.set({saved});
     if (runtimeChanged) await ext.storage.session.set({runtime});
@@ -256,8 +324,12 @@ function enqueue(operation) {
         if(changedConfig || slot.status!==prev.slots[id]?.status) sendConfig(s,slot);
       }
       const n = Object.values(s.slots).filter(x=>x.status==='live').length;
-      ext.action.setBadgeBackgroundColor({color:s.limited?'#b45d36':'#16624c'});
-      ext.action.setBadgeText({text:s.limited?'!':n?String(n):''});
+      const label=s.limited?'!':n?String(n):'';
+      if(badge!==label){
+        ext.action.setBadgeBackgroundColor({color:s.limited?'#b45d36':'#16624c'});
+        ext.action.setBadgeText({text:label});
+        badge=label;
+      }
       if(changed || changedConfig || Object.keys(s.slots).length<5)publish();
       else if(!paintTimer)paintTimer=setTimeout(publish,180);
     }
@@ -278,6 +350,33 @@ async function importTabs(s) {
   }
   return {added, existing, failed};
 }
+async function stopAll(s) {
+  // Revoke all leases before waiting for any individual page to close.
+  s.queue=[];
+  s.held=false;
+  s.armed=false;
+  s.armSince=0;
+  s.errors={};
+  const ids=Object.keys(s.slots);
+  for(const slot of Object.values(s.slots)){
+    slot.linkedArm=false;
+    slot.activateBy=0;
+    disarmPage(slot);
+  }
+  await ext.storage.session.set({runtime:sessionState(s)});
+  for(let i=0;i<ids.length;i+=12){
+    await Promise.all(ids.slice(i,i+12).map(async id=>{
+      try{
+        await adapter.close(s.slots[id],E.find(s,id),true);
+        E.forget(s,id);
+      }catch{
+        s.errors[id]='Could not close this search. Check Trade and try Stop again.';
+        s.held=true;
+      }
+    }));
+  }
+  if(!Object.keys(s.slots).length && s.hub)await closeEmptyHost(s.hub).catch(()=>{});
+}
 async function dashboard(s,c,sender) {
   const windowId = sender.tab.windowId;
   if (['get','start','startAll','resume','settings'].includes(c.type)) await countExternal(s);
@@ -287,7 +386,8 @@ async function dashboard(s,c,sender) {
     if(s.hub){
       const host=await readTab(s.hub.tab);
       if(!hubMatch(s,host))lostHub(s,s.hub.tab,'Trade host closed. Start again when ready.');
-      else present=await hubMessage(s.hub,'hostPing').then(msg=>new Set(msg.keys)).catch(()=>null);
+      else if(host.frozen || host.discarded)suspended(s,host.id);
+      else present=await hubMessage(s.hub,'hostPing').then(msg=>new Set(msg.keys)).catch(()=>{suspended(s,host.id);return null;});
     }
     for (const [id,slot] of Object.entries(s.slots)) {
       if(slot.frameKey){
@@ -296,11 +396,12 @@ async function dashboard(s,c,sender) {
       }
       const t = await readTab(slot.tab);
       if (!t || !same(E.find(s,id),tabUrl(t))) E.forget(s,id);
-      else if (t.discarded || t.frozen) slot.status='closed';
+      else if (t.discarded || t.frozen) suspended(s,t.id);
     }
     return {state:dashboardState(s)};
   }
   if (c.type === 'import') return importTabs(s);
+  if (c.type === 'stopAll') return stopAll(s);
   if (c.type === 'restore') return TradeBackup.restore(s,c.text);
   if (c.type === 'trade' || c.type === 'login') {
     const recent = c.type === 'login' ? (await tradeTabs()).find(t =>
@@ -319,20 +420,21 @@ async function dashboard(s,c,sender) {
   }
   if (['start','startAll','resume','save'].includes(c.type)) s.windowId = windowId;
   const outcome=await E.command(s,c,adapter);
-  if(c.type==='stopAll' || (c.type==='stop' && !Object.keys(s.slots).length && !s.queue.length)){
+  if(c.type==='stop' && !Object.keys(s.slots).length && !s.queue.length){
     s.armed=false;
     s.armSince=0;
   }
   return outcome;
 }
-async function content(s,c,sender) {
-  const tab = await readTab(sender.tab.id);
+async function content(s,c,sender,received=Date.now(),knownTab) {
+  const tab = knownTab===undefined ? await readTab(sender.tab.id) : knownTab;
   if (!tab || !official(tab.url)) return;
   const child=sender.frameId>0;
   const id=child ? slotsFor(s,tab.id).find(id=>s.slots[id].frameKey===c.frameKey) : owner(s,tab.id);
   const managed = id && (child ? hubMatch(s,tab) && same(E.find(s,id),sender.url) &&
     (s.slots[id].frameId==null || s.slots[id].frameId===sender.frameId) : !s.slots[id].frameKey && same(E.find(s,id),tab.url));
   if(child && !managed)return;
+  if(managed && (tab.frozen || tab.discarded)){suspended(s,tab.id);return;}
   if(!child && (c.frameKey!=null || (hubMatch(s,tab) && c.type!=='home')))return;
   const key = documentKey(sender,c);
   if (c.type === 'home') { await showHome(tab.windowId); await compact(s.group); return; }
@@ -344,7 +446,7 @@ async function content(s,c,sender) {
     if (!managed || !key || !same(E.find(s,id),sender.url) || (!child && !same(E.find(s,id),tabUrl(tab)))) return {managed:false};
     const slot=s.slots[id];
     if(slot.document && slot.document!==key){
-      Object.assign(slot,{activateBy:0,status:'waiting',since:Date.now(),linkedArm:false,grabber:false,allowed:false});
+      Object.assign(slot,{activateBy:0,status:'waiting',since:Date.now(),linkedArm:false,grabber:false,grabberAt:0,allowed:false});
     }
     slot.document = key;
     if(child)slot.frameId=sender.frameId;
@@ -389,6 +491,9 @@ async function content(s,c,sender) {
   }
   if(managed && key && c.type==='grabber' && s.slots[id].document===key && same(E.find(s,id),sender.url)){
     const slot=s.slots[id], now=Date.now();
+    if(c.armSince!=null && c.armSince!==(s.armSince||0))return;
+    if(received<(s.armSince||0) || now-received>=110000)return;
+    slot.grabberAt=received;
     slot.grabber=true;
     slot.allowed=c.allowed===true;
     slot.auto=c.auto===true;
@@ -402,7 +507,7 @@ async function content(s,c,sender) {
     return;
   }
   if (managed && key && c.type === 'feed' && s.slots[id].document === key && same(E.find(s,id),sender.url)) {
-    E.report(s,id,c.report,Date.now());
+    E.report(s,id,c.report,received);
     if(s.slots[id].status!=='live')s.slots[id].linkedArm=false;
   }
 }
@@ -438,7 +543,24 @@ ext.runtime.onMessage.addListener((c,sender,reply)=>{
   if (!sender.tab || (sender.frameId !== 0 && !(sender.frameId>0 && /^[0-9a-f]{32}$/.test(c.frameKey) && official(sender.url) && ['home','hello','session','controlReady','feed','grabber'].includes(c.type)))) return;
   const admin = validHome(sender.url);
   if (!admin && !official(sender.url)) return;
-  return respond(enqueue(s=>admin ? dashboard(s,c,sender) : content(s,c,sender)),reply);
+  const received=Date.now();
+  const counter=c.type==='feed' && c.report?.status==='live';
+  const receipt=c.type==='grabber' && c.limited!==true && !(c.until>Math.max(received,cache?.travelUntil||0)) &&
+    (c.armSince==null || c.armSince===cache?.armSince);
+  if(!admin && (counter || receipt) && cache && !cache.held && !cache.limited && cache.auth==='signedIn'){
+    const key=documentKey(sender,c);
+    const id=key && Object.keys(cache.slots).find(id=>{
+      const x=cache.slots[id];
+      return x.tab===sender.tab.id && x.document===key && (x.frameId||0)===sender.frameId && x.frameKey===c.frameKey;
+    });
+    if(id && cache.slots[id].status==='live' && same(E.find(cache,id),sender.url)){
+      reports.set(c.type+':'+key,{id,c,sender,at:received});
+      if(!reportTimer)reportTimer=setTimeout(flushReports,120);
+      return respond(Promise.resolve(),reply);
+    }
+  }
+  return respond(enqueue(s=>admin ? dashboard(s,c,sender) : content(s,c,sender,received),
+    !admin && ['feed','grabber','session','hello'].includes(c.type)),reply);
 });
 ext.action.onClicked.addListener(t=>{
   if (firefox && ext.sidebarAction?.open) return openFirefoxDock().catch(()=>showHome(t.windowId));
@@ -477,7 +599,7 @@ ext.tabs.onUpdated.addListener((tabId,change,tab)=>{
         lostHub(s,tabId,'The Trade tab reloaded. Restart these searches.');
       }
       else if(change.discarded || change.frozen){
-        for(const id of slotsFor(s,tabId)) {s.slots[id].status='closed';s.slots[id].linkedArm=false;}
+        suspended(s,tabId);
       }
       return;
     }
@@ -497,7 +619,7 @@ ext.tabs.onUpdated.addListener((tabId,change,tab)=>{
       await countExternal(s);
       await resultConfig(tabId,{managed:false});
     } else if (change.discarded || change.frozen) {
-      s.slots[id].status = 'closed';
+      suspended(s,tabId);
     } else if (change.status === 'loading' && !change.url) {
       Object.assign(s.slots[id],{status:'waiting',since:Date.now()});
     }

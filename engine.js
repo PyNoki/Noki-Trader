@@ -6,7 +6,7 @@
   const blank = () => ({
     presets: [], settings: {...defaults},
     retryAt: 0, limited: false, nextAt: 0, pressureUntil: 0,
-    armed: false, armSince: 0, travelUntil: 0, lastTravel: null,
+    armed: false, armOnStart: false, armSince: 0, travelUntil: 0, lastTravel: null,
     slots: {}, queue: [], external: 0, until: 0, group: null, windowId: null, auth: 'unknown',
     errors: {}, activity: [], held: false
   });
@@ -176,8 +176,12 @@
     let result;
     switch(c.type) {
       case 'save': result = await save(s,c,adapter); break;
-      case 'start': queue(s,c.id); break;
-      case 'startAll': for (const p of s.presets) queue(s,p.id); break;
+      case 'start':
+      case 'startAll':
+        if (c.type==='start') queue(s,c.id);
+        else for (const p of s.presets) queue(s,p.id);
+        if(s.armOnStart && !s.armed && s.queue.length)arm(s,true,adapter.now());
+        break;
       case 'cancel': s.queue = []; s.held = false; break;
       case 'stop': await stop(s,c.id,adapter); break;
       case 'delete': {
@@ -209,7 +213,10 @@
         break;
       }
       case 'pause': s.until = c.on ? adapter.now() + 30000 : 0; break;
-      case 'arm': arm(s,c.on,adapter.now()); break;
+      case 'arm':
+        arm(s,c.on,adapter.now());
+        s.armOnStart=c.on && c.remember===true;
+        break;
       case 'settings': {
         const next = readSettings({...s.settings,...c});
         if (next.packed !== (s.settings.packed ?? defaults.packed) && (active(s) || s.queue.length))

@@ -63,6 +63,10 @@ function price(p) {
   let range=min==null ? (max==null?'':'≤ '+max) : (max==null?'≥ '+min:min===max?min:min+'–'+max);
   return [range,amounts[currency]||currency].filter(v=>v!=='').join(' ')||'Any price';
 }
+function confirmed(slot) {
+  return !!(s.armed && slot?.status==='live' && slot.grabber && slot.allowed && slot.linkedArm &&
+    slot.grabberAt && Date.now()-slot.grabberAt<110000);
+}
 function displayState(p) {
   const slot=s.slots[p.id];
   if(s.queue.includes(p.id)) return ['queued','Queued #'+(s.queue.indexOf(p.id)+1)];
@@ -73,7 +77,8 @@ function displayState(p) {
     if(s.travelUntil>Date.now())return ['queued','Cooldown'];
     if(Math.max(s.until,s.pressureUntil)>Date.now()) return ['queued','Paused'];
     if(slot.until>Date.now() && ['manual','travel'].includes(slot.reason)) return ['queued','Cooldown'];
-    return ['live','Live'];
+    if(s.armed && !confirmed(slot))return ['check',!slot.grabber?'No Grabber':!slot.allowed?'Allow Arm':'Arm pending'];
+    return ['live',s.armed?'Armed':'Live'];
   }
   const issue={signedOut:'Sign in',limited:'Rate hold',closed:'Disconnected',error:'Check Trade'}[slot.status];
   if(issue || Date.now()-slot.since>20000) return ['check',issue||'Check Trade'];
@@ -100,7 +105,10 @@ function renderRows() {
   const visible=[];
   for(const p of s.presets) {
     const [key,text]=displayState(p);
-    if((!status || key===status) && (!query||[p.name,p.league,price(p),p.price.currency].join(' ').toLowerCase().includes(query))) visible.push(row(p,key,text));
+    const slot=s.slots[p.id];
+    const matches=status==='unarmed'?s.armed && slot?.status==='live' && !confirmed(slot):
+      status==='live'?slot?.status==='live':!status || key===status;
+    if(matches && (!query||[p.name,p.league,price(p),p.price.currency].join(' ').toLowerCase().includes(query))) visible.push(row(p,key,text));
   }
   $('empty').hidden=!!s.presets.length;
   $('noHits').hidden=!s.presets.length||!!visible.length;
@@ -152,21 +160,23 @@ function render() {
   $('travelPanel').hidden=!connected;
   const armed=!!s.armed, cooldown=(s.travelUntil||0)-Date.now();
   const linked=slots.filter(x=>x.grabber && x.allowed);
-  const synced=linked.filter(x=>x.linkedArm && x.status==='live');
+  const synced=linked.filter(confirmed);
   const interval=slots.find(x=>x.grabber && Number.isFinite(x.interval))?.interval;
-  label('armedState',!armed?'Off':synced.length?'Armed':'Waiting');
+  label('armedState',!armed?(s.armOnStart?'Auto':'Off'):synced.length===live && live?'Armed':synced.length?'Partial':'Waiting');
   $('armedState').classList.toggle('on',armed && synced.length>0);
   label('linkedCount',(armed?synced.length:linked.length)+' / '+slots.length);
   label('travelTimer',cooldown>0?secs(cooldown):interval==null?'—':interval+'s');
   $('travelTimer').classList.toggle('busy',cooldown>0);
-  label('armTravel',armed?'Disarm Grabber':'Arm Grabber');
-  $('armTravel').setAttribute('aria-pressed',String(armed));
-  const hint=!slots.length?'Start a search to check the Grabber connection.':
-    !slots.some(x=>x.grabber)?'Open a live result and check that Poe Trade Grabber 5.4.3 or later is running.':
+  label('armTravel',armed?'Disarm Grabber':s.armOnStart?'Disable auto-arm':'Arm Grabber');
+  $('armTravel').setAttribute('aria-pressed',String(armed || !!s.armOnStart));
+  const hint=!armed && s.armOnStart?'Grabber will arm when you start a search.':
+    !slots.length && armed?'New live searches will arm as they connect.':
+    !slots.length?'Start a search to check the Grabber connection.':
+    !slots.some(x=>x.grabber)?'Open a live result and check that Poe Trade Grabber 5.4.4 or later is running.':
     !linked.length?'Enable “Allow Noki Trader to arm” in Grabber settings on Trade.':
     !armed?'Uses the travel mode and interval you set in Grabber.':
     cooldown>0?'All linked searches share this cooldown.':
-    synced.length<live?'Some live pages have not confirmed Arm. Check the Grabber panel on Trade.':
+    synced.length<live?'Use the “Not armed” filter to see which live searches still need Arm.':
     synced.length?(synced.some(x=>x.auto)?'Auto travel is on. The first eligible listing gets the shared cooldown.':'Manual travel is on. Open the matching result to travel.'):'Waiting for a live search.';
   label('travelHint',hint);
   const matches=s.activity.slice(0,12).map(({id,count,time})=>{
@@ -264,12 +274,12 @@ document.addEventListener('click',async e=>{
     switch(type){
       case 'arm':
         if(!e.isTrusted || !connected)return;
-        if(s.armed)return await call({type:'arm',on:false});
+        if(s.armed || s.armOnStart)return await call({type:'arm',on:false});
         return $('armDialog').showModal();
       case 'confirmArm':
         if(!e.isTrusted || !$('armDialog').open || !connected)return;
         $('armDialog').close();
-        return await call({type:'arm',on:true});
+        return await call({type:'arm',on:true,remember:$('armOnStart').checked});
       case 'dock':
         if(desktop)await desktop.call({type:'dock'});
         else if(webext.sidebarAction?.open)await webext.sidebarAction.open();
@@ -302,7 +312,7 @@ async function init(){
   if(connected) {
     deskWindow=(await webext.windows.getCurrent()).id;
     $('dock').hidden=panel||!(webext.sidePanel?.open||webext.sidebarAction?.open);
-    webext.runtime.onMessage.addListener(m=>{if(m?.type==='snapshot'){s=m.state;render();}});
+    webext.runtime.onMessage.addListener(m=>{if(m?.type==='snapshot'){s=m.state;if(!document.hidden)render();}});
     s=(await call({type:'get'})).state;
   } else {
     $('local').hidden=!!desktop;
@@ -333,10 +343,11 @@ async function init(){
           window.dispatchEvent(new CustomEvent('noki:status'));
           render();
         }catch(err){problem(err);}
-      },state=>{if(connected){s=state;render();}});
+      },state=>{if(connected){s=state;if(!document.hidden)render();}});
     }
   }
   render();
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)render();});
   setInterval(()=>{if(!document.hidden)render();},1000);
 }
 init().catch(problem);

@@ -41,7 +41,15 @@ Starts are at least five seconds apart. Each managed page has up to 20 seconds t
 
 The connector works without a travel script. **Passed** counts listings that made it through the filter. It does not count trips or confirm that a seller is available.
 
-If you already use Poe Trade Grabber 5.4.3 or later, open a managed search with the eye button. Set your travel interval and preferences in Grabber, enable **Allow Noki Trader to arm** and save. **Arm Grabber** on the dashboard requests arming on connected live searches and any new ones this session. The linked count shows how many pages acknowledged the request. **Disarm Grabber** leaves the feeds connected. **Stop all** disarms and closes managed pages. The script and its settings are separate from this download.
+For Poe Trade Grabber 5.4.4 or later, set this up once in the same browser profile.
+
+1. Open a managed search with the eye button. Choose the travel mode and interval in Grabber, enable **Allow Noki Trader to arm** and save. Grabber is a separate install.
+2. Select **Arm Grabber** in the dashboard. Leave **Arm on future starts in this browser** checked to remember this choice, or clear it for just this session. When remembered, starting one preset or pressing **Start all** arms new searches as they go live. Opening the dashboard alone does not start a search.
+3. Check the Travel panel. **Armed** means every live search has acknowledged Arm. **Partial** means some have. The **Not armed** status filter lists live pages missing acknowledgement. Use the eye icon to open a problem page and check the script or its permission. A sleeping or disconnected page may lose its acknowledgement. **Auto** means the next start will arm Grabber.
+
+**Disarm Grabber** clears the remembered choice while leaving searches connected. **Stop all** disarms the session and closes the managed pages, keeping your choice for the next start. Use **Disable auto-arm** to clear it while idle. Backups cannot enable it.
+
+Grabber records existing results before activation, including items inside a hidden panel. It waits for a live feed and an enabled travel button on the newest result. A previously displayed item, a skipped batch or an older item below a loading listing is ineligible. If Grabber loads late, results already present when it first sees the page are treated as existing items.
 
 Grabber coordinates travel across same-origin tabs and frames within one browser profile. During the shared cooldown, results are skipped and additional starts wait. Existing searches stay connected. The interval is set in Grabber. Different browsers, profiles, containers and site origins have separate storage and locks. No global lock covers them. Keep your searches together in one profile. When the browser cannot coordinate the lock, travel requires the official page. Automatic travel can risk account restrictions under [GGG’s terms](https://www.pathofexile.com/legal/terms-of-use-and-privacy-policy) and [macro rules](https://www.pathofexile.com/developer/docs/index). Use manual travel where required.
 

@@ -386,3 +386,32 @@ test('shared travel cooldown pauses launches, preserves live pages and obeys lon
   assert.equal(opened.length,3);
   assert.deepEqual(closed,[]);
 });
+
+test('remembered Arm waits for an explicit start, survives Stop all and clears on Disarm',async()=>{
+  const {s,send,advance,ids}=await fixture(3);
+  assert.equal(s.armOnStart,false);
+  await send('arm',{on:true,remember:true});
+  await send('startAll');
+  await send('stopAll');
+  assert(!s.armed && s.armOnStart);
+  advance(60000);
+  await send('tick');
+  assert(!s.armed);
+  await send('start',{id:ids[0]});
+  const since=s.armSince;
+  assert(s.armed && since>0);
+  advance(5000);
+  await send('start',{id:ids[1]});
+  assert.equal(s.armSince,since);
+  await send('arm',{on:false});
+  await send('startAll');
+  assert(!s.armed && !s.armOnStart);
+  await send('arm',{on:true,remember:true});
+  await send('stopAll');
+  await send('startAll');
+  assert(s.armed);
+  await send('arm',{on:true,remember:false});
+  await send('stopAll');
+  await send('startAll');
+  assert(!s.armed && !s.armOnStart);
+});
