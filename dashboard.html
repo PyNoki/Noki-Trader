@@ -91,6 +91,12 @@
         <dl><dt>Per search</dt><dd id="per"></dd><dt>Across searches</dt><dd id="allGap"></dd><dt>Repeat results</dt><dd id="repeats"></dd></dl>
         <button class="quiet wide" data-icon="tune" data-cmd="settings">Adjust limits</button>
       </section>
+      <section id="travelPanel" class="panel" hidden>
+        <div class="flex"><i class="mint" data-icon="travel"></i><h2>Travel</h2><span id="armedState" class="tag push">Off</span></div>
+        <dl><dt>Grabber linked</dt><dd id="linkedCount">0 / 0</dd><dt>Global cooldown</dt><dd id="travelTimer">Ready</dd></dl>
+        <button id="armTravel" class="wide" data-cmd="arm" aria-pressed="false">Arm Grabber</button>
+        <p id="travelHint" role="status"></p>
+      </section>
       <section class="panel recent">
         <div class="flex"><i data-icon="pulse"></i><h2>Recent matches</h2></div>
         <div id="activity"></div>
@@ -114,16 +120,25 @@
   <p class="error" role="alert"></p>
   <div class="actions flex"><button type="button" class="quiet danger" id="remove" data-cmd="remove">Delete</button><button type="button" class="quiet push" data-cmd="close">Cancel</button><button id="saveBtn" class="accent">Save preset</button></div>
 </form></dialog>
+<dialog id="armDialog" aria-labelledby="armTitle">
+  <div class="flex"><h2 id="armTitle">Arm Poe Trade Grabber</h2><button type="button" class="icon push quiet" aria-label="Close" data-icon="close" data-cmd="close"></button></div>
+  <p>This applies to all live and upcoming searches in this browser session. Each linked page follows your Grabber travel and confirmation preferences.</p>
+  <p>In the Grabber settings on Trade, enable <strong>Allow Noki Trader to arm</strong> and choose the cooldown. Only one search can travel during that interval.</p>
+  <p class="risk">GGG restricts website automation. Automatic travel can risk your account. <a target="_blank" rel="noopener noreferrer" href="https://www.pathofexile.com/legal/terms-of-use-and-privacy-policy">Site terms</a></p>
+  <div class="actions flex"><button class="quiet push" data-cmd="close">Cancel</button><button class="accent" id="armNow" data-cmd="confirmArm">Arm this session</button></div>
+</dialog>
 <dialog id="prefs"><form id="limits">
   <div class="flex"><h2>Search limits</h2><button type="button" class="icon push quiet" aria-label="Close" data-icon="close" data-cmd="close"></button></div>
-  <label>Maximum active searches<input id="cap" type="number" step="1" min="1" max="30" required></label>
-  <p class="hint">Starts are always at least 5 seconds apart. Additional searches wait for a free slot. Lowering the cap leaves existing searches running.</p>
+  <label>Maximum active searches<input id="cap" type="number" step="1" min="1" max="100" required></label>
+  <p class="hint">Up to 100 searches, at least five seconds apart. Your cap is local. Trade can limit connections sooner. Lowering the cap leaves existing searches running.</p>
+  <label class="check"><input type="checkbox" id="packed"> Keep searches together in one Trade tab</label>
+  <p class="hint">Each live search still loads its own Trade page and uses memory. Stop all before switching between one tab and individual tabs.</p>
   <label class="check"><input type="checkbox" id="enabled"> Use smart filtering</label>
   <div class="pair">
     <label>Per search (seconds)<input id="spacing" type="number" step="0.1" min="0" max="120" required></label>
     <label>Across searches (seconds)<input id="globalGap" type="number" step="0.1" min="0" max="120" required></label>
   </div>
-  <p class="hint">Skip repeat batches for 60 seconds and respect Confirm-3 travel and manual pauses. Skipped listings are dropped. Use 0 to disable a spacing rule.</p>
+  <p class="hint">Skip repeat batches for 60 seconds and respect shared travel and manual pauses. Skipped listings are dropped. Use 0 to disable a spacing rule.</p>
   <p class="hint">The official site sets its own limits. A rate warning blocks starts and results until the cooldown ends and you resume.</p>
   <p class="error" role="alert"></p>
   <div class="actions flex"><button type="button" class="quiet push" data-cmd="close">Cancel</button><button class="accent">Save limits</button></div>

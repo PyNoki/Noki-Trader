@@ -213,3 +213,13 @@ label.check{display:flex;align-items:center;gap:8px;margin-top:23px}
 }
 #reloadBridge{margin-top:12px}
 #appStatus{margin-top:13px;overflow-wrap:anywhere}
+#travelPanel dl{padding:15px 0;gap:9px}
+#travelPanel .tag.on{color:var(--mint);border-color:#36785e;background:#19382b}
+#travelPanel button[aria-pressed=true]{color:var(--mint);border-color:#37735e;background:#1c392f}
+#travelPanel #travelHint{margin-top:11px;font-size:12px;color:#a7b8c4}
+#armDialog p{margin-top:14px;color:#c6d4db}
+#armDialog .risk{color:var(--amber)}
+#armDialog a{color:inherit}
+#travelTimer.busy{color:var(--amber)}
+@media(min-width:761px) and (max-width:1160px){aside:has(#travelPanel:not([hidden])){grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:760px){aside{grid-template-columns:1fr}}

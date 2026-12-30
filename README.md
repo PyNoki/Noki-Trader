@@ -29,15 +29,25 @@ The browser connector is required because a localhost page cannot access another
 
 ## Run the watchlist
 
-Switch on one search or press **Start all**. The dashboard collects native Trade pages into a collapsed tab group in the same browser window. Each live search still uses one browser tab. **Dock** keeps controls visible beside the official results. In Firefox, click Noki Trader in the browser toolbar to open the sidebar if prompted. The eye icon and recent match list open the managed page. The external arrow opens the saved static search.
+Switch on one search or press **Start all**. By default Noki keeps the official search pages inside one Trade tab. Use the selector at the top or the dashboard eye button to switch between them. Started searches stay connected concurrently. A queued preset has no live coverage until it starts. Each page still needs memory and its own connection. Closing or reloading the shared tab interrupts all its searches.
 
-Starts are at least five seconds apart. Each managed page has up to 20 seconds to display one recognizable, enabled English **Activate Live Search** button. It receives at most one activation click. Green means authentication or an incoming listing confirmed the live feed. If a control is ambiguous or a page stays at **Check Trade**, inspect the page manually. The app does not click Travel, Whisper, trade confirmations or sign-in prompts.
+If the site or browser cannot load an embedded search, stop all, open **Adjust limits** and clear **Keep searches together in one Trade tab**. This uses individual tabs in a collapsed group. **Dock** keeps controls visible beside the official results. In Firefox, click Noki Trader in the browser toolbar to open the sidebar if prompted. The eye icon and recent match list open the managed page. The external arrow opens the saved static search.
+
+Starts are at least five seconds apart. Each managed page has up to 20 seconds to display one recognizable, enabled English **Activate Live Search** button. It receives at most one activation click. Green means authentication or an incoming listing confirmed the live feed. If a control is ambiguous or a page stays at **Check Trade**, inspect the page manually. The connector never clicks Travel, Whisper, trade confirmations or sign-in prompts. A separate optional userscript can handle travel if you opt in.
 
 **Cancel queue** leaves running searches alone. **Stop all** removes pending starts and requests **Stop Live Search** on each managed page if available, then closes those managed pages. A page repurposed for another search or site is left open. Closing the dashboard or exiting the tray alone does not stop browser searches. Stop them first. If the browser restores old tabs after a reboot, check them before starting again.
 
+## Optional travel controls
+
+The connector works without a travel script. **Passed** counts listings that made it through the filter. It does not count trips or confirm that a seller is available.
+
+If you already use Poe Trade Grabber 5.4.3 or later, open a managed search with the eye button. Set your travel interval and preferences in Grabber, enable **Allow Noki Trader to arm** and save. **Arm Grabber** on the dashboard requests arming on connected live searches and any new ones this session. The linked count shows how many pages acknowledged the request. **Disarm Grabber** leaves the feeds connected. **Stop all** disarms and closes managed pages. The script and its settings are separate from this download.
+
+Grabber coordinates travel across same-origin tabs and frames within one browser profile. During the shared cooldown, results are skipped and additional starts wait. Existing searches stay connected. The interval is set in Grabber. Different browsers, profiles, containers and site origins have separate storage and locks. No global lock covers them. Keep your searches together in one profile. When the browser cannot coordinate the lock, travel requires the official page. Automatic travel can risk account restrictions under [GGG’s terms](https://www.pathofexile.com/legal/terms-of-use-and-privacy-policy) and [macro rules](https://www.pathofexile.com/developer/docs/index). Use manual travel where required.
+
 ## Filtering and traffic
 
-- The default active cap is 20, adjustable from 1 to 30. Excess presets wait. This is a local setting, not an allowance from the site.
+- The default active cap is 20, adjustable from 1 to 100. Excess presets wait. This is a local setting. Trade determines how many concurrent connections it accepts. At five seconds apart, 100 starts take at least 8 minutes 15 seconds.
 - The smart filter drops bursts within three seconds per search and 1.5 seconds across managed searches on the same origin. Complete repeat batches are suppressed within each search for 60 seconds. A mixed batch passes as a whole. Simultaneous arrivals can race the shared timer.
 - If an existing compatible filter has set a manual or travel pause, the dashboard respects that timing. **Pause results** drops incoming batches for 30 seconds without disconnecting. Skipped batches are never replayed.
 - Sign-out blocks starts. If Trade exposes rate headers showing 80% usage, the dashboard waits for that rule's time window. HTTP 429 or live close code 1013 blocks starts and managed results until the countdown finishes and you press **Resume**. The dashboard respects an exposed Retry-After, with a 60-second fallback. The site controls network connections and retries. Throttling is still possible.

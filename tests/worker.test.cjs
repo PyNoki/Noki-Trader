@@ -12,6 +12,7 @@ const files = name => readFileSync(join(__dirname, '..', name), 'utf8');
 const ext = 'abcdefghijklmnopabcdefghijklmnop';
 const home = 'chrome-extension://' + ext + '/dashboard.html';
 const prefix = 'https://pathofexile2.com/trade/search/poe2/Example/';
+const hostUrl = /^https:\/\/pathofexile2\.com\/trade\/search\/poe2#noki-host-([0-9a-f]{32})$/;
 const start = 1900000000000;
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const web = { URL, URLSearchParams, Blob, TextEncoder, TextDecoder, CompressionStream,
@@ -34,10 +35,10 @@ function storage() {
   };
 }
 
-function browser({firefox = false, documentIds = true, grouping = true} = {}) {
-  let now = start, id = 0, groupId = 0, timer = 0;
+function browser({firefox = false, documentIds = true, grouping = true, packed = false} = {}) {
+  let now = start, id = 0, groupId = 0, timer = 0, frameId = 0;
   const tabs = new Map(), groups = new Map(), messages = [], removed = [], clients = new Map();
-  const timers = new Map(), alarms = new Map();
+  const timers = new Map(), alarms = new Map(), frames = new Map();
   const addTab = (url, windowId = 7, active = false) => {
     const tab = { id: ++id, windowId, url, active, groupId: -1 };
     tabs.set(tab.id, tab);
@@ -48,6 +49,29 @@ function browser({firefox = false, documentIds = true, grouping = true} = {}) {
     if (!t) throw Error('Unknown tab');
     return t;
   };
+  // Stand in for the isolated top-level host. Each child has its own browser
+  // frame ID and document identity even though its sender.tab is the same tab.
+  function hostMessage(tabId,msg,options) {
+    const tab=one(tabId);
+    const hostKey=hostUrl.exec(tab.url)?.[1], key=msg.frameKey;
+    if (!hostKey || msg.hostKey!==hostKey || options?.frameId!==0)
+      return {ok:false,error:'Wrong host'};
+    if (msg.type!=='hostPing' && !/^[a-f0-9]{32}$/.test(key))
+      return {ok:false,error:'Invalid frame key'};
+    const frame=frames.get(key);
+    if (msg.type==='hostAdd') {
+      if (!msg.url?.startsWith(prefix) || msg.url.endsWith('/live') || !msg.name ||
+          (frame && (frame.tab!==tab || frame.url!==msg.url))) return {ok:false,error:'Invalid frame'};
+      if (!frame) {
+        frameId++;
+        frames.set(key,{tab,frameKey:key,frameId,url:msg.url,name:msg.name,
+          ...(documentIds ? {documentId:'child-doc-'+frameId} : {docNonce:randomUUID()})});
+      }
+    }
+    if (msg.type==='hostView' && frame?.tab!==tab) return {ok:false,error:'Missing frame'};
+    if (msg.type==='hostRemove' && frame?.tab===tab) frames.delete(key);
+    return {ok:true,keys:[...frames.values()].filter(f=>f.tab===tab).map(f=>f.frameKey)};
+  }
   const chrome = {
     runtime: {
       id: ext, onMessage: event(), onInstalled: event(), onConnect: event(),
@@ -84,6 +108,7 @@ function browser({firefox = false, documentIds = true, grouping = true} = {}) {
         assert(Number.isInteger(tabId), 'must close only a specific managed tab');
         one(tabId);
         removed.push(tabId);
+        for (const [key,frame] of frames) if (frame.tab.id===tabId) frames.delete(key);
         tabs.delete(tabId);
         chrome.tabs.onRemoved.emit(tabId);
       },
@@ -99,8 +124,17 @@ function browser({firefox = false, documentIds = true, grouping = true} = {}) {
       },
       async sendMessage(tabId, msg, options) {
         messages.push({ tabId, options: structuredClone(options), ...structuredClone(msg) });
+        if (['hostPing','hostAdd','hostView','hostRemove'].includes(msg.type)) return hostMessage(tabId,msg,options);
+        let listener=clients.get(tabId);
+        if (packed && ['liveControl','config'].includes(msg.type)) {
+          const frame=[...frames.values()].find(f=>f.tab.id===tabId && (documentIds ?
+            options?.documentId===f.documentId : options?.frameId===f.frameId && msg.docNonce===f.docNonce));
+          listener=frame?.listener;
+          if (!listener && msg.type==='liveControl')
+            return frame && msg.liveUrl===frame.url+'/live' ? 'clicked' : 'blocked';
+        }
         let result;
-        const answer = clients.get(tabId)?.emit(structuredClone(msg),{id:ext},value=>{result=value;})[0];
+        const answer = listener?.emit(structuredClone(msg),{id:ext},value=>{result=value;})[0];
         return firefox ? answer : result;
       },
     },
@@ -109,6 +143,7 @@ function browser({firefox = false, documentIds = true, grouping = true} = {}) {
       async update(key, changes) { return Object.assign(groups.get(key), changes); },
     },
   };
+  chrome.storage.local.data.saved={settings:{enabled:true,cap:20,spacing:3000,globalGap:1500,packed}};
   if (firefox) {
     chrome.runtime.getURL = path => 'moz-extension://6fbd5cb0-f391-4e46-82d2-fa32b449e555/' + path;
     delete chrome.storage.local.setAccessLevel;
@@ -152,11 +187,16 @@ function browser({firefox = false, documentIds = true, grouping = true} = {}) {
     return result.value;
   }
   const state = async tab => (await call(tab, { type: 'get' })).state;
-  const searches = () => [...tabs.values()].filter(t => t.groupId !== -1 && t.url.startsWith(prefix));
+  const searches = () => [...tabs.values()].filter(t => packed ? hostUrl.test(t.url) : t.groupId !== -1 && t.url.startsWith(prefix));
+  const child = (frame,msg,overrides={}) => request(frame.tab,{
+    frameKey:frame.frameKey,...(documentIds?{}:{docNonce:frame.docNonce}),...msg
+  },{url:frame.url,frameId:frame.frameId,...(documentIds?{documentId:frame.documentId}:{}),...overrides});
 
   // Exercise the same trusted click handlers and isolated-world event bridge as the browser.
-  async function bridge(tab, control = null) {
-    const window = new EventTarget(), document = new EventTarget(), note = {}, cfgs = [];
+  async function bridge(tab, control = null, frame = null) {
+    const window = new EventTarget(), document = new EventTarget(), note = {}, cfgs = [], links=[];
+    window.parent=window.top=frame?{location:new URL(tab.url)}:window;
+    window.name=frame?'noki-search-'+frame.frameKey:'';
     const button = () => ({ addEventListener(name, fn) { this[name] = fn; } });
     const send = button(), back = button();
     const root = { querySelectorAll: () => [send, back], querySelector: () => note };
@@ -166,11 +206,17 @@ function browser({firefox = false, documentIds = true, grouping = true} = {}) {
     document.defaultView = {getComputedStyle:()=>({})};
     if (control) control.ownerDocument=document;
     window.addEventListener('noktd:config', e => cfgs.push(JSON.parse(e.detail)));
+    window.addEventListener('noki:grabber-control', e => links.push(JSON.parse(e.detail)));
     const onMessage = event();
-    clients.set(tab.id, onMessage);
-    const runtime = { id: ext, onMessage, getURL: chrome.runtime.getURL, sendMessage: msg => request(tab, msg) };
+    if (frame) frame.listener=onMessage;
+    else clients.set(tab.id, onMessage);
+    const runtime = { id: ext, onMessage, getURL: chrome.runtime.getURL, sendMessage(msg) {
+      if (!frame) return request(tab,msg);
+      if (!documentIds && msg.type==='hello') frame.docNonce=msg.docNonce;
+      return request(tab,msg,{url:frame.url,frameId:frame.frameId,...(documentIds?{documentId:frame.documentId}:{})});
+    }};
     const client = vm.createContext({
-      ...web, CustomEvent, window, document, location: new URL(tab.url), Date: class extends Date {static now(){return now;}},
+      ...web, CustomEvent, window, document, location: new URL(frame?.url||tab.url), Date: class extends Date {static now(){return now;}},
       [firefox ? 'browser' : 'chrome']: { runtime },
       setInterval() {}, clearInterval() {},
       setTimeout(fn, ms) { timers.set(++timer,{time:now+ms,fn});return timer; },
@@ -179,7 +225,11 @@ function browser({firefox = false, documentIds = true, grouping = true} = {}) {
     for (const name of ['links.js', 'session.js', 'live-control.js', 'bridge.js']) vm.runInContext(files(name), client, { filename: name });
     await settle();
     return {
-      send, back, note, cfgs,
+      send, back, note, cfgs, links,
+      async grab(obj) {
+        window.dispatchEvent(new CustomEvent('noki:grabber-state', {detail:JSON.stringify(obj)}));
+        await settle();
+      },
       async report(obj) {
         window.dispatchEvent(new CustomEvent('noktd:feed', { detail: JSON.stringify(obj) }));
         await settle();
@@ -187,7 +237,8 @@ function browser({firefox = false, documentIds = true, grouping = true} = {}) {
     };
   }
 
-  return { chrome, tabs, groups, messages, removed, alarms, addTab, request, call, state, searches, advance, bridge };
+  return { chrome, tabs, groups, messages, removed, alarms, addTab, request, call, state, searches, advance, bridge,
+    frames,child,now:()=>now };
 }
 
 test('only this extension’s top frame can send commands, and page messages cannot act as dashboard', async () => {
@@ -211,7 +262,7 @@ test('bridge saves the real current search only on a trusted click and opens one
   assert.equal(view.cfgs.at(-1).managed, false);
   assert.equal(view.send.hidden, false);
   await view.send.click({ isTrusted: false });
-  assert.equal(b.chrome.storage.local.data.saved, undefined);
+  assert.deepEqual(b.chrome.storage.local.data.saved.presets||[], []);
   await view.send.click({ isTrusted: true });
   assert.equal(view.note.textContent, 'Preset saved');
   const [preset] = b.chrome.storage.local.data.saved.presets;
@@ -690,4 +741,322 @@ test('Firefox localhost connector authenticates with the proof, binds dock to it
   assert.equal(answers.at(-1).type,'disconnected');
   assert.equal(retries.length,1);
   assert.equal(await b.request(tab,{type:'openDock',docNonce:handshakes[0].docNonce}),undefined);
+});
+
+const grabber = until => ({type:'grabber',allowed:true,armed:true,auto:true,interval:12,until,limited:false});
+
+async function connectChild(b,frame,passed=1) {
+  const hello=await b.child(frame,{type:'hello'});
+  assert.equal(hello?.value?.managed,true);
+  await b.child(frame,{type:'controlReady'});
+  await b.child(frame,{type:'feed',report:{status:'live',passed}});
+}
+
+for (const [label,opts] of [
+  ['Chrome',{}], ['Firefox',{firefox:true}], ['Firefox with fallback nonce',{firefox:true,documentIds:false}],
+]) {
+  test(label+' keeps packed searches independently addressable in one same-origin host',async()=>{
+    const b=browser({...opts,packed:true}), {dash,first,ids}=await prepare(b,2);
+    assert.match(first.url,hostUrl);
+    assert.equal(first.windowId,dash.windowId);
+    assert.equal(first.active,false);
+    assert.equal(b.frames.size,1);
+    const [a]=b.frames.values();
+    assert.equal(a.url,prefix+'search1');
+    await connectChild(b,a,3);
+    await b.advance(4999);
+    assert.equal(b.frames.size,1);
+    await b.advance(1);
+    assert.equal(b.frames.size,2);
+    const [,c]=b.frames.values();
+    assert.equal(c.url,prefix+'search2');
+    assert.notEqual(c.frameKey,a.frameKey);
+    assert.equal(c.tab,first);
+    await connectChild(b,c,8);
+    const s=await b.state(dash);
+    assert.equal(s.external,0);
+    assert.equal(s.slots[ids[0]].passed,3);
+    assert.equal(s.slots[ids[1]].passed,8);
+    assert.equal(s.slots[ids[0]].status,'live');
+    assert.equal(s.slots[ids[1]].status,'live');
+    assert(!JSON.stringify(s).includes(a.frameKey));
+    assert(!JSON.stringify(s).includes(c.frameKey));
+    assert(!('hub' in s));
+    assert.equal(b.searches().length,1);
+    assert.equal(b.tabs.size,2);
+    assert.equal(b.messages.filter(m=>m.type==='hostAdd').length,2);
+    const checkTarget=(msg,frame)=>{
+      assert.equal(msg.tabId,first.id);
+      if (opts.documentIds===false) {
+        assert.equal(msg.options.frameId,frame.frameId);
+        assert.equal(msg.docNonce,frame.docNonce);
+        assert(!JSON.stringify(s).includes(frame.docNonce));
+      } else assert.equal(msg.options.documentId,frame.documentId);
+    };
+    const controls=b.messages.filter(m=>m.type==='liveControl' && m.target);
+    assert.equal(controls.length,2);
+    checkTarget(controls[0],a);
+    checkTarget(controls[1],c);
+    await b.call(dash,{type:'arm',on:true});
+    const armed=b.messages.filter(m=>m.type==='config' && m.cfg.armed);
+    assert.equal(armed.length,2);
+    checkTarget(armed[0],a);
+    checkTarget(armed[1],c);
+    await b.call(dash,{type:'view',id:ids[1]});
+    assert.equal(b.messages.findLast(m=>m.type==='hostView').frameKey,c.frameKey);
+    assert.equal(first.active,true);
+    await b.call(dash,{type:'stop',id:ids[0]});
+    assert.deepEqual(b.removed,[]);
+    assert.equal(b.messages.findLast(m=>m.type==='hostRemove').frameKey,a.frameKey);
+    assert.deepEqual([...b.frames.keys()],[c.frameKey]);
+    await b.child(a,{type:'feed',report:{status:'limited',passed:104}});
+    await b.child(c,{type:'feed',report:{status:'live',passed:9}});
+    const remaining=await b.state(dash);
+    assert.equal(remaining.limited,false);
+    assert.deepEqual(Object.keys(remaining.slots),[ids[1]]);
+    assert.equal(remaining.slots[ids[1]].passed,9);
+    await b.call(dash,{type:'stopAll'});
+    assert.deepEqual(b.removed,[first.id]);
+    assert.equal(b.frames.size,0);
+    assert.equal((await b.state(dash)).armed,false);
+    assert(!b.chrome.storage.session.data.runtime.hub);
+  });
+}
+
+test('only a matching packed document, frame, key, route and host may report or activate',async()=>{
+  const b=browser({packed:true}), {dash,first,ids}=await prepare(b,2);
+  const [a]=b.frames.values();
+  const imposter=b.addTab(first.url);
+  for (const [msg,overrides] of [
+    [{frameKey:'f'.repeat(32)},{}], [{frameKey:undefined},{}], [{},{frameId:0}],
+    [{},{url:prefix+'other'}], [{},{url:'https://example.org/'}], [{},{tab:imposter}],
+  ]) {
+    const hello=await b.child(a,{type:'hello',...msg},overrides);
+    assert.notEqual(hello?.value?.managed,true);
+  }
+  const hello=await b.child(a,{type:'hello'});
+  assert.equal(hello?.value?.managed,true);
+  for (const [msg,overrides] of [
+    [{frameKey:'e'.repeat(32)},{}],[{frameKey:undefined},{}],[{},{documentId:'stale'}],
+    [{},{frameId:a.frameId+9}],[{},{url:prefix+'other'}],[{},{url:'https://example.org/'}],
+    [{},{tab:imposter}],[{},{frameId:0}],
+  ]) {
+    await b.child(a,{type:'controlReady',...msg},overrides);
+    await b.child(a,{type:'feed',report:{status:'limited',passed:81},...msg},overrides);
+    await b.child(a,{type:'session',auth:'signedOut',...msg},overrides);
+  }
+  const before=await b.state(dash);
+  assert.equal(before.slots[ids[0]].passed,0);
+  assert.equal(before.auth,'unknown');
+  assert.equal(before.limited,false);
+  assert.equal(b.messages.filter(m=>m.type==='liveControl').length,0);
+  await connectChild(b,a,4);
+  await b.advance(5000);
+  const [,c]=b.frames.values();
+  await connectChild(b,c,6);
+  await b.child(a,{type:'feed',frameKey:c.frameKey,report:{status:'live',passed:100}});
+  await b.child(c,{type:'feed',frameKey:a.frameKey,report:{status:'live',passed:100}});
+  const after=await b.state(dash);
+  assert.equal(after.slots[ids[0]].passed,4);
+  assert.equal(after.slots[ids[1]].passed,6);
+  await b.call(dash,{type:'stopAll'});
+  assert.deepEqual(b.removed,[first.id]);
+  assert(b.tabs.has(imposter.id));
+});
+
+test('armed packed pages share a travel deadline without dropping live searches or admitting stale links',async()=>{
+  const b=browser({packed:true}), {dash,ids}=await prepare(b,3);
+  const [a]=b.frames.values();
+  await connectChild(b,a);
+  await b.child(a,grabber(0));
+  assert(!(await b.state(dash)).slots[ids[0]].linkedArm);
+  await b.advance(5000);
+  const [,c]=b.frames.values();
+  await b.call(dash,{type:'arm',on:true});
+  await b.child(c,{type:'hello'});
+  await b.child(c,grabber(0));
+  assert(!(await b.state(dash)).slots[ids[1]].linkedArm);
+  await connectChild(b,c);
+  const until=b.now()+12000;
+  await b.child(a,grabber(until),{documentId:'stale'});
+  await b.child(c,{...grabber(until),frameKey:a.frameKey});
+  await b.child(c,grabber(until),{frameId:0});
+  const before=await b.state(dash);
+  assert.equal(before.travelUntil,0);
+  assert(!before.slots[ids[0]].linkedArm);
+  await b.child(a,grabber(until));
+  await b.child(c,grabber(0));
+  const s=await b.state(dash);
+  assert.equal(s.armed,true);
+  assert.equal(s.travelUntil,until);
+  for (const [i,frame] of [a,c].entries()) {
+    assert.equal(s.slots[ids[i]].linkedArm,true);
+    const cfg=b.messages.findLast(m=>m.type==='config' && m.options.documentId===frame.documentId).cfg;
+    assert.equal(cfg.armed,true);
+    assert.equal(cfg.travelUntil,until);
+    assert.equal(cfg.until,until);
+  }
+  await b.call(dash,{type:'arm',on:false});
+  const off=await b.state(dash);
+  assert.equal(off.travelUntil,until);
+  assert.equal(off.armed,false);
+  assert(Object.values(off.slots).every(slot=>!slot.linkedArm && !slot.linkError));
+  assert(!('armed' in b.chrome.storage.local.data.saved));
+  assert(!('travelUntil' in b.chrome.storage.local.data.saved));
+  await b.advance(11999);
+  assert.equal(b.frames.size,2);
+  const waiting=await b.state(dash);
+  assert.deepEqual(waiting.queue,[ids[2]]);
+  assert(Object.values(waiting.slots).every(slot=>slot.status==='live'));
+  await b.advance(1);
+  assert.equal(b.frames.size,3);
+  assert.deepEqual(b.removed,[]);
+  assert.equal(b.messages.filter(m=>m.type==='hostRemove').length,0);
+});
+
+test('a closed or externally navigated hub releases all child slots and no unrelated tab',async()=>{
+  for (const cause of ['closed','navigation']) {
+    const b=browser({packed:true}), {dash,first}=await prepare(b,2);
+    await connectChild(b,[...b.frames.values()][0]);
+    await b.advance(5000);
+    await connectChild(b,[...b.frames.values()][1]);
+    const ordinary=b.addTab(prefix+'ordinary/live');
+    if (cause==='closed') await b.chrome.tabs.remove(first.id);
+    else {
+      first.url='https://example.org/reused';
+      b.chrome.tabs.onUpdated.emit(first.id,{url:first.url},first);
+    }
+    const s=await b.state(dash);
+    assert.deepEqual(s.slots,{});
+    assert.equal(s.external,1);
+    await b.call(dash,{type:'stopAll'});
+    assert.deepEqual(b.removed,cause==='closed'?[first.id]:[]);
+    assert.equal(b.messages.filter(m=>m.type==='hostRemove').length,0);
+    assert(b.tabs.has(ordinary.id));
+  }
+});
+
+test('real packed bridges pass the armed lease only to live frames and defer a pending control during travel',async()=>{
+  const b=browser({packed:true,firefox:true,documentIds:false});
+  const {first,dash,ids}=await prepare(b,2);
+  const [a]=b.frames.values();
+  const wrongParent=await b.bridge({url:'https://example.org/'},null,{...a});
+  assert.deepEqual(wrongParent.cfgs,[]);
+  const primary=liveButton(), secondary=liveButton();
+  const view=await b.bridge(first,primary,a);
+  await b.advance(260);
+  assert.equal(primary.clicks,1);
+  await view.report({status:'live'});
+  await b.call(dash,{type:'arm',on:true});
+  const lease=view.links.at(-1);
+  assert.equal(lease.armed,true);
+  assert.equal(lease.key,a.frameKey);
+  assert(lease.lease>b.now());
+  assert(b.alarms.has('noki-lease'));
+  await b.advance(5000);
+  const [,c]=b.frames.values();
+  const next=await b.bridge(first,secondary,c);
+  assert.equal(next.links.at(-1).armed,false);
+  const until=b.now()+12000;
+  await view.grab({...grabber(until),key:c.frameKey});
+  await view.grab({...grabber(until),key:a.frameKey,padding:'x'.repeat(512)});
+  assert.equal((await b.state(dash)).travelUntil,0);
+  await view.grab({...grabber(until),key:a.frameKey});
+  const state=await b.state(dash);
+  assert.equal(state.travelUntil,until);
+  assert.equal(state.slots[ids[0]].linkedArm,true);
+  assert.equal(next.links.at(-1).until,until);
+  assert.equal(next.links.at(-1).armed,false);
+  await b.advance(260);
+  await b.advance(11739);
+  assert.equal(secondary.clicks,0);
+  await b.advance(1);
+  assert.equal(secondary.clicks,1);
+  await next.report({status:'live'});
+  assert.equal(next.links.at(-1).armed,true);
+  b.chrome.alarms.onAlarm.emit({name:'noki-lease'});
+  await settle();
+  assert(view.links.at(-1).lease>lease.lease);
+  await b.call(dash,{type:'stopAll'});
+  assert.equal(view.links.at(-1).armed,false);
+  assert.equal(next.links.at(-1).armed,false);
+  assert.equal(primary.clicks,2);
+  assert.equal(secondary.clicks,2);
+  assert(!b.alarms.has('noki-lease'));
+});
+
+test('a packed HTTP 401 identifies the correct child and disables travel across the host',async()=>{
+  const b=browser({packed:true}), {first,dash,ids}=await prepare(b,2);
+  const [a]=b.frames.values();
+  await connectChild(b,a);
+  await b.advance(5000);
+  const [,c]=b.frames.values();
+  await connectChild(b,c);
+  await b.call(dash,{type:'arm',on:true});
+  b.chrome.webRequest.onHeadersReceived.emit({
+    tabId:first.id,frameId:c.frameId,documentId:c.documentId,statusCode:401,
+  });
+  const state=await b.state(dash);
+  assert.equal(state.auth,'signedOut');
+  assert.equal(state.slots[ids[0]].status,'live');
+  assert.equal(state.slots[ids[1]].status,'signedOut');
+  for(const frame of [a,c]) {
+    const cfg=b.messages.findLast(m=>m.type==='config' && m.options.documentId===frame.documentId).cfg;
+    assert.equal(cfg.armed,false);
+    assert.equal(cfg.until,Number.MAX_SAFE_INTEGER);
+  }
+  assert.deepEqual(b.removed,[]);
+});
+
+test('reloading a populated host clears its frames, disarms and holds the remaining queue',async()=>{
+  const b=browser({packed:true}), {first,dash,ids}=await prepare(b,3);
+  const loading=()=>b.chrome.tabs.onUpdated.emit(first.id,{status:'loading'},first);
+  loading(); // Initial page load, before any child has connected.
+  const [a]=b.frames.values();
+  await connectChild(b,a);
+  await b.advance(5000);
+  const [,c]=b.frames.values();
+  await connectChild(b,c);
+  await b.call(dash,{type:'arm',on:true});
+  b.frames.clear();
+  loading();
+  await b.child(c,{type:'feed',report:{status:'live',passed:88}});
+  const state=await b.state(dash);
+  assert.equal(state.armed,false);
+  assert.equal(state.held,true);
+  assert.deepEqual(state.slots,{});
+  assert.deepEqual(state.queue,[ids[2]]);
+  assert(state.errors[ids[0]] && state.errors[ids[1]]);
+  assert(!b.chrome.storage.session.data.runtime.hub);
+  await b.advance(30000);
+  assert.equal(b.frames.size,0);
+  assert.equal(b.messages.filter(m=>m.type==='hostAdd').length,2);
+});
+
+test('replacement child documents need fresh live status before inheriting an armed session',async()=>{
+  const b=browser({packed:true}), {dash,ids}=await prepare(b,1);
+  const [a]=b.frames.values();
+  await connectChild(b,a,3);
+  await b.call(dash,{type:'arm',on:true});
+  await b.child(a,grabber(0));
+  assert((await b.state(dash)).slots[ids[0]].linkedArm);
+  const stale={...a};
+  a.documentId='new-document';
+  const hello=await b.child(a,{type:'hello'});
+  assert.equal(hello.value.managed,true);
+  assert.equal(hello.value.armed,false);
+  assert.equal(hello.value.activateBy,0);
+  await b.child(stale,{type:'feed',report:{status:'live',passed:99}});
+  await b.child(stale,grabber(b.now()+12000));
+  const waiting=await b.state(dash);
+  assert.equal(waiting.travelUntil,0);
+  assert(!waiting.slots[ids[0]].linkedArm);
+  assert.notEqual(waiting.slots[ids[0]].status,'live');
+  await b.child(a,{type:'controlReady'});
+  assert.equal(b.messages.filter(m=>m.type==='liveControl' && m.target).length,1);
+  await b.child(a,{type:'feed',report:{status:'live',passed:1}});
+  await b.child(a,grabber(0));
+  const live=await b.state(dash);
+  assert.equal(live.slots[ids[0]].status,'live');
+  assert.equal(live.slots[ids[0]].linkedArm,true);
 });

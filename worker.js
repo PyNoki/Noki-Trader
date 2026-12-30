@@ -37,12 +37,12 @@ function documentKey(sender, msg) {
     return 'nonce:' + msg.docNonce;
   return '';
 }
-function toDocument(tab, key, msg) {
+function toDocument(tab, key, msg, frameId=0) {
   if (firefox && key?.startsWith('nonce:'))
-    return ext.tabs.sendMessage(tab, {...msg,docNonce:key.slice(6)}, {frameId:0});
+    return ext.tabs.sendMessage(tab, {...msg,docNonce:key.slice(6)}, {frameId});
   return ext.tabs.sendMessage(tab, msg, key ? {documentId:key} : {frameId:0});
 }
-const resultConfig = (tab,cfg,key) => toDocument(tab,key,{type:'config',cfg}).catch(() => {});
+const resultConfig = (tab,cfg,key,frame) => toDocument(tab,key,{type:'config',cfg},frame).catch(() => {});
 const compact = async (group) => {
   if (group == null || !canGroup) return;
   const tabs = await ext.tabs.query({groupId: group});
@@ -58,14 +58,90 @@ async function showHome(windowId) {
   if (tab) await activate(tab);
   else await ext.tabs.create({windowId,url:home});
 }
-// Only a managed top-level document receives the narrowly scoped click request.
+// One real Trade document per live preset. Only the top-level container can
+// manage its own same-origin frames. The tab and the frame both have to match.
+const hubUrl=key=>trade+'#noki-host-'+key;
+const newKey=()=>crypto.randomUUID().replaceAll('-','');
+const hubMatch=(s,t)=>!!t && !!s.hub && s.hub.tab===t.id && tabUrl(t)===hubUrl(s.hub.key);
+const slotsFor=(s,tab)=>Object.keys(s.slots).filter(id=>s.slots[id].tab===tab);
+async function hubMessage(hub,type,fields={}) {
+  const answer=await ext.tabs.sendMessage(hub.tab,{type,hostKey:hub.key,...fields},{frameId:0});
+  if(!answer?.ok)throw Error(answer?.error||'Trade host unavailable. Check the Trade page.');
+  return answer;
+}
+async function openPacked(p,s) {
+  let hub=s.hub;
+  if(!hubMatch(s,hub&&await readTab(hub.tab))){
+    if(Object.values(s.slots).some(slot=>slot.frameKey)) throw Error('Trade host was closed. Check the watchlist.');
+    const key=newKey();
+    const tab=await ext.tabs.create({windowId:s.windowId,active:false,url:hubUrl(key)});
+    hub=s.hub={tab:tab.id,key};
+    const deadline=Date.now()+10000;
+    for(let i=0;;i++){
+      try{await hubMessage(hub,'hostPing');break;}
+      catch{
+        const current=await readTab(hub.tab);
+        if(!current || i>=50 || Date.now()>=deadline || (tabUrl(current)&&tabUrl(current)!=='about:blank'&&!hubMatch(s,current))){
+          if(hubMatch(s,current))await ext.tabs.remove(hub.tab).catch(()=>{});
+          delete s.hub;
+          throw Error('Trade host could not load. Check sign-in or switch to individual tabs.');
+        }
+        await new Promise(resolve=>setTimeout(resolve,200));
+      }
+    }
+  }
+  const frameKey=newKey();
+  try{
+    await hubMessage(hub,'hostAdd',{frameKey,name:p.name,url:p.liveUrl.slice(0,-5)});
+  } catch(err){
+    if(!slotsFor(s,hub.tab).length && hubMatch(s,await readTab(hub.tab))){
+      await ext.tabs.remove(hub.tab).catch(()=>{});
+      delete s.hub;
+    }
+    throw err;
+  }
+  return {id:hub.tab,frameKey,groupId:null,control:true};
+}
+function lostHub(s,tab,reason) {
+  if(s.hub?.tab!==tab)return;
+  for(const id of slotsFor(s,tab)){
+    E.forget(s,id);
+    s.errors[id]=reason;
+  }
+  delete s.hub;
+  s.armed=false;
+  s.armSince=0;
+  if(s.queue.length)s.held=true;
+}
+async function closePacked(slot,p,t) {
+  const hub=cache?.hub;
+  if(!hub || hub.tab!==t.id || tabUrl(t)!==hubUrl(hub.key))return;
+  if(slot.document)await resultConfig(slot.tab,{managed:true,armed:false,until:Number.MAX_SAFE_INTEGER},slot.document,slot.frameId);
+  await press(slot,p,false);
+  await hubMessage(hub,'hostRemove',{frameKey:slot.frameKey});
+  const check=await hubMessage(hub,'hostPing');
+  if(check.keys?.length===0 && tabUrl(await readTab(t.id))===hubUrl(hub.key)){
+    await ext.tabs.remove(t.id);
+  }
+}
+function slotConfig(s,slot) {
+  const config=E.config(s);
+  if(s.auth==='signedOut' || s.held)config.until=Number.MAX_SAFE_INTEGER;
+  config.armed=!!(s.armed && slot.status==='live' && !s.limited && !s.held && s.auth==='signedIn');
+  return config;
+}
+function sendConfig(s,slot) {
+  if(slot.document)return resultConfig(slot.tab,slotConfig(s,slot),slot.document,slot.frameId);
+}
+
+// Only a managed document receives the narrowly scoped click request.
 async function press(slot,p,target) {
   if (!slot.document) return 'missing';
   const deadline=Date.now()+(target?1200:400);
   let timer;
   try {
     const acknowledgement=toDocument(slot.tab,slot.document,
-      {type:'liveControl',target,liveUrl:p.liveUrl,deadline});
+      {type:'liveControl',target,liveUrl:p.liveUrl,deadline},slot.frameId);
     return await Promise.race([acknowledgement,new Promise(resolve=>{
       timer=setTimeout(()=>resolve('timeout'),target?1250:450);
     })]);
@@ -82,6 +158,7 @@ const adapter = {
     if (Object.keys(s.slots).length + s.external >= s.settings.cap) return null;
     const existing = open.find(t=>isLive(tabUrl(t)) && same(p,tabUrl(t)));
     if (existing) throw Object.assign(Error('Already open on Trade. Close the original live page before starting here.'),{duplicate:true});
+    if(s.settings.packed)return openPacked(p,s);
     // Keep the official site in control of every live search. Never open a new window.
     const t = await ext.tabs.create({windowId:s.windowId,active:false,url:p.liveUrl.slice(0,-'/live'.length)});
     if (firefox && !canGroup) return {id:t.id, groupId:null, control:true};
@@ -103,8 +180,10 @@ const adapter = {
   async close(slot,p) {
     const t = await readTab(slot.tab);
     if (!t) return;
+    if(slot.frameKey)return closePacked(slot,p,t);
     // A tab reused by the user is no longer ours. Never close a whole group.
     if (!same(p,tabUrl(t))) { await resultConfig(t.id,{managed:false}); return; }
+    if(slot.document)await resultConfig(slot.tab,{managed:true,armed:false,until:Number.MAX_SAFE_INTEGER},slot.document);
     await press(slot,p,false);
     const after=await readTab(t.id);
     if (!after || !same(p,tabUrl(after))) return;
@@ -118,6 +197,7 @@ async function state() {
   if (!cache) {
     const [{saved}, {runtime}] = await Promise.all([ext.storage.local.get('saved'),ext.storage.session.get('runtime')]);
     cache = Object.assign(E.blank(),saved,runtime);
+    cache.settings=E.readSettings(cache.settings);
   }
   return cache;
 }
@@ -136,8 +216,21 @@ const durable = s => (({presets,settings,limited,retryAt,nextAt,pressureUntil}) 
   ({presets,settings,limited,retryAt,nextAt,pressureUntil}))(s);
 // Keep document IDs and isolated-world nonces out of dashboard messages.
 function dashboardState(s) {
-  const slots = Object.fromEntries(Object.entries(s.slots).map(([id,{document,...rest}])=>[id,rest]));
-  return {...s,slots};
+  const slots = Object.fromEntries(Object.entries(s.slots).map(([id,{document,frameKey,frameId,...rest}])=>[id,rest]));
+  const {hub,...state}=s;
+  return {...state,slots};
+}
+// Large watchlists can produce many reports in the same instant. Decisions
+// and per-document commands run immediately. Only coalesce dashboard repaints.
+let paintTimer;
+function publish() {
+  clearTimeout(paintTimer);
+  paintTimer=0;
+  const snapshot={type:'snapshot',state:dashboardState(cache)};
+  ext.runtime.sendMessage(snapshot).catch(()=>{});
+  for(const port of desktopPorts.values()){
+    try{port.postMessage(snapshot);}catch{}
+  }
 }
 function enqueue(operation) {
   const work = serial.then(async () => {
@@ -148,25 +241,25 @@ function enqueue(operation) {
     const runtime = {...s};
     for (const k in saved) delete runtime[k];
     const changed = JSON.stringify(durable(prev)) !== JSON.stringify(saved);
-    const runtimeChanged = Object.keys(runtime).some(k => JSON.stringify(prev[k]) !== JSON.stringify(s[k]));
+    const runtimeChanged = (!!prev.hub!==!!s.hub) || Object.keys(runtime).some(k => JSON.stringify(prev[k]) !== JSON.stringify(s[k]));
     if (changed) await ext.storage.local.set({saved});
     if (runtimeChanged) await ext.storage.session.set({runtime});
     cache = s;
     schedule(s);
     if (changed || runtimeChanged) {
-      if (JSON.stringify(E.config(s)) !== JSON.stringify(E.config(prev))) {
-        for (const slot of Object.values(s.slots)) {
-          if (slot.document) resultConfig(slot.tab,E.config(s),slot.document);
-        }
+      if(s.armed!==prev.armed){
+        if(s.armed)ext.alarms.create('noki-lease',{periodInMinutes:1});
+        else ext.alarms.clear('noki-lease');
+      }
+      const changedConfig=JSON.stringify(E.config(s))!==JSON.stringify(E.config(prev)) || s.auth!==prev.auth || s.held!==prev.held;
+      for(const [id,slot] of Object.entries(s.slots)){
+        if(changedConfig || slot.status!==prev.slots[id]?.status) sendConfig(s,slot);
       }
       const n = Object.values(s.slots).filter(x=>x.status==='live').length;
       ext.action.setBadgeBackgroundColor({color:s.limited?'#b45d36':'#16624c'});
       ext.action.setBadgeText({text:s.limited?'!':n?String(n):''});
-      const snapshot={type:'snapshot',state:dashboardState(s)};
-      ext.runtime.sendMessage(snapshot).catch(()=>{});
-      for (const port of desktopPorts.values()) {
-        try {port.postMessage(snapshot);} catch {}
-      }
+      if(changed || changedConfig || Object.keys(s.slots).length<5)publish();
+      else if(!paintTimer)paintTimer=setTimeout(publish,180);
     }
     return value;
   });
@@ -190,7 +283,17 @@ async function dashboard(s,c,sender) {
   if (['get','start','startAll','resume','settings'].includes(c.type)) await countExternal(s);
   if (c.type === 'get') {
     await compact(s.group);
+    let present;
+    if(s.hub){
+      const host=await readTab(s.hub.tab);
+      if(!hubMatch(s,host))lostHub(s,s.hub.tab,'Trade host closed. Start again when ready.');
+      else present=await hubMessage(s.hub,'hostPing').then(msg=>new Set(msg.keys)).catch(()=>null);
+    }
     for (const [id,slot] of Object.entries(s.slots)) {
+      if(slot.frameKey){
+        if(!present?.has(slot.frameKey)){slot.status='closed';slot.linkedArm=false;}
+        continue;
+      }
       const t = await readTab(slot.tab);
       if (!t || !same(E.find(s,id),tabUrl(t))) E.forget(s,id);
       else if (t.discarded || t.frozen) slot.status='closed';
@@ -209,38 +312,55 @@ async function dashboard(s,c,sender) {
   if (c.type === 'view') {
     const id = s.slots[c.id]?.tab;
     const t = id && await readTab(id);
-    if (!same(E.find(s,c.id),tabUrl(t))) throw Error('No running page for this search.');
+    if(s.slots[c.id]?.frameKey && hubMatch(s,t)) await hubMessage(s.hub,'hostView',{frameKey:s.slots[c.id].frameKey});
+    else if (!same(E.find(s,c.id),tabUrl(t))) throw Error('No running page for this search.');
     await activate(t);
     return;
   }
   if (['start','startAll','resume','save'].includes(c.type)) s.windowId = windowId;
-  return E.command(s,c,adapter);
+  const outcome=await E.command(s,c,adapter);
+  if(c.type==='stopAll' || (c.type==='stop' && !Object.keys(s.slots).length && !s.queue.length)){
+    s.armed=false;
+    s.armSince=0;
+  }
+  return outcome;
 }
 async function content(s,c,sender) {
   const tab = await readTab(sender.tab.id);
   if (!tab || !official(tab.url)) return;
-  const id = owner(s,tab.id);
-  const managed = id && same(E.find(s,id),tab.url);
+  const child=sender.frameId>0;
+  const id=child ? slotsFor(s,tab.id).find(id=>s.slots[id].frameKey===c.frameKey) : owner(s,tab.id);
+  const managed = id && (child ? hubMatch(s,tab) && same(E.find(s,id),sender.url) &&
+    (s.slots[id].frameId==null || s.slots[id].frameId===sender.frameId) : !s.slots[id].frameKey && same(E.find(s,id),tab.url));
+  if(child && !managed)return;
+  if(!child && (c.frameKey!=null || (hubMatch(s,tab) && c.type!=='home')))return;
   const key = documentKey(sender,c);
   if (c.type === 'home') { await showHome(tab.windowId); await compact(s.group); return; }
-  if (c.type === 'send') {
+  if (c.type === 'send' && !child) {
     if (!route(tab.url) || route(c.url)?.url !== route(tab.url).url) throw Error('Wait for the search to finish loading.');
     return E.command(s,{type:'save',url:tab.url,dedupe:true},adapter);
   }
   if (c.type === 'hello') {
-    if (!managed || !key || !same(E.find(s,id),sender.url) || !same(E.find(s,id),tabUrl(tab))) return {managed:false};
+    if (!managed || !key || !same(E.find(s,id),sender.url) || (!child && !same(E.find(s,id),tabUrl(tab)))) return {managed:false};
     const slot=s.slots[id];
-    if (slot.document && slot.document !== key) slot.activateBy=0;
+    if(slot.document && slot.document!==key){
+      Object.assign(slot,{activateBy:0,status:'waiting',since:Date.now(),linkedArm:false,grabber:false,allowed:false});
+    }
     slot.document = key;
-    return {...E.config(s),activateBy:slot.activateBy || 0,...(key.startsWith('nonce:')?{requireNonce:true}:{})};
+    if(child)slot.frameId=sender.frameId;
+    return {...slotConfig(s,slot),activateBy:slot.activateBy || 0,...(key.startsWith('nonce:')?{requireNonce:true}:{})};
   }
   if (c.type === 'controlReady' && managed) {
     const slot=s.slots[id], p=E.find(s,id), now=Date.now();
     if (!key || slot.document!==key || !same(p,sender.url) ||
-        !same(p,tabUrl(tab)) || !(slot.activateBy>now) || slot.status!=='waiting') return;
-    if (s.auth==='signedOut' || s.limited || s.held || s.pressureUntil>now) {
+        (!child && !same(p,tabUrl(tab))) || !(slot.activateBy>now) || slot.status!=='waiting') return;
+    if (s.auth==='signedOut' || s.limited || s.held || Math.max(s.pressureUntil,s.travelUntil)>now) {
       if (s.limited || s.auth==='signedOut') slot.status=s.limited?'limited':'signedOut';
-      else if (s.pressureUntil<slot.activateBy && !s.held) return {waitUntil:s.pressureUntil};
+      else if (!s.held) {
+        const waitUntil=Math.max(s.pressureUntil,s.travelUntil);
+        slot.activateBy=Math.max(slot.activateBy,waitUntil+5000);
+        return {waitUntil};
+      }
       slot.activateBy=0;
       return;
     }
@@ -267,8 +387,23 @@ async function content(s,c,sender) {
     }
     return;
   }
+  if(managed && key && c.type==='grabber' && s.slots[id].document===key && same(E.find(s,id),sender.url)){
+    const slot=s.slots[id], now=Date.now();
+    slot.grabber=true;
+    slot.allowed=c.allowed===true;
+    slot.auto=c.auto===true;
+    slot.linkedArm=slotConfig(s,slot).armed && slot.allowed && c.armed===true;
+    if(Number.isFinite(c.interval) && c.interval>=0 && c.interval<=3600)slot.interval=c.interval;
+    if(Number.isSafeInteger(c.until) && c.until>now && c.until<=now+3600000 && c.until>s.travelUntil){
+      s.travelUntil=c.until;
+      s.lastTravel={id,time:now};
+    }
+    if(c.limited===true && !s.limited)E.holdRate(s,0,now);
+    return;
+  }
   if (managed && key && c.type === 'feed' && s.slots[id].document === key && same(E.find(s,id),sender.url)) {
     E.report(s,id,c.report,Date.now());
+    if(s.slots[id].status!=='live')s.slots[id].linkedArm=false;
   }
 }
 function respond(work,reply) {
@@ -300,7 +435,7 @@ ext.runtime.onMessage.addListener((c,sender,reply)=>{
       return dashboard(s,c,{tab:{windowId}});
     }),reply);
   }
-  if (!sender.tab || sender.frameId !== 0) return;
+  if (!sender.tab || (sender.frameId !== 0 && !(sender.frameId>0 && /^[0-9a-f]{32}$/.test(c.frameKey) && official(sender.url) && ['home','hello','session','controlReady','feed','grabber'].includes(c.type)))) return;
   const admin = validHome(sender.url);
   if (!admin && !official(sender.url)) return;
   return respond(enqueue(s=>admin ? dashboard(s,c,sender) : content(s,c,sender)),reply);
@@ -310,11 +445,20 @@ ext.action.onClicked.addListener(t=>{
   return showHome(t.windowId);
 });
 ext.alarms.onAlarm.addListener(a=>{
+  if(a.name==='noki-lease')enqueue(s=>{if(s.armed)for(const slot of Object.values(s.slots))sendConfig(s,slot);});
   if (a.name === 'trade-start') { scheduled=0; enqueue(s=>E.tick(s,adapter)); }
 });
 ext.tabs.onRemoved.addListener(tab=>enqueue(s=>{
+  if(s.hub?.tab===tab){
+    if(slotsFor(s,tab).length)lostHub(s,tab,'Trade host closed. Restart the searches to reconnect.');
+    else delete s.hub;
+    return;
+  }
   const id = owner(s,tab);
-  if (id) E.forget(s,id);
+  if(id){
+    E.forget(s,id);
+    if(!Object.keys(s.slots).length && !s.queue.length){s.armed=false;s.armSince=0;}
+  }
   if (s.external) return countExternal(s);
 }));
 ext.tabs.onActivated.addListener(({tabId})=>enqueue(async s=>{
@@ -326,6 +470,16 @@ ext.tabs.onUpdated.addListener((tabId,change,tab)=>{
     const id = owner(s,tabId);
     if (/^https:\/\/(?:www\.)?pathofexile2\.com\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(?:account\/)?(?:login|sign-in)(?:[/?#]|$)/i.test(change.url || '')) {
       s.auth='signedOut';
+    }
+    if(s.hub?.tab===tabId){
+      if(change.url && change.url!==hubUrl(s.hub.key))lostHub(s,tabId,'Trade host changed page. Restart when ready.');
+      else if(change.status==='loading' && !change.url && slotsFor(s,tabId).some(id=>s.slots[id].document)){
+        lostHub(s,tabId,'The Trade tab reloaded. Restart these searches.');
+      }
+      else if(change.discarded || change.frozen){
+        for(const id of slotsFor(s,tabId)) {s.slots[id].status='closed';s.slots[id].linkedArm=false;}
+      }
+      return;
     }
     if (!id) {
       if (change.url && (s.external || isLive(change.url))) await countExternal(s);
@@ -362,7 +516,8 @@ ext.webRequest.onHeadersReceived.addListener(d=>{
     }
     if (d.statusCode === 401 && owner(s,d.tabId)) {
       s.auth='signedOut';
-      s.slots[owner(s,d.tabId)].status='signedOut';
+      const id=s.hub?.tab===d.tabId ? slotsFor(s,d.tabId).find(id=>s.slots[id].frameId===d.frameId) : owner(s,d.tabId);
+      if(id)Object.assign(s.slots[id],{status:'signedOut',linkedArm:false});
     }
   });
 },{urls:api},['responseHeaders']);

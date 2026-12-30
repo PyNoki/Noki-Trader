@@ -8,6 +8,7 @@ let deskWindow;
 const panel=connected && new URLSearchParams(location.search).get('panel')==='1';
 if(panel)document.body.classList.add('panelView');
 const paths={
+  travel:'M2 10L22 3l-7 19-3-9-10-3zM12 13L22 3',
   refresh:'M4 10a8 8 0 1 1 1 7M4 4v6h6',
   folder:'M3 6h7l2 2h9v12H3z',
   dock:'M3 4h18v16H3zM14 4v16',
@@ -69,6 +70,7 @@ function displayState(p) {
   if(!slot) return ['off','Off'];
   if(s.limited) return ['check','Rate hold'];
   if(slot.status==='live') {
+    if(s.travelUntil>Date.now())return ['queued','Cooldown'];
     if(Math.max(s.until,s.pressureUntil)>Date.now()) return ['queued','Paused'];
     if(slot.until>Date.now() && ['manual','travel'].includes(slot.reason)) return ['queued','Cooldown'];
     return ['live','Live'];
@@ -120,6 +122,7 @@ function alerts() {
   else if(gate==='login') html=box('Sign in to PoE 2 Trade','Use the official site in this browser profile. Come back and resume when signed in.',btn('login','Sign in on Trade')+btn('resume','Resume'));
   else if(gate==='hold') html=box('Starts paused','Check the search status and resume the queue when ready.',btn('resume','Resume'));
   else if(s.pressureUntil>Date.now()) html=box('Near a Trade limit','Pausing new starts and listing batches for '+secs(s.pressureUntil-Date.now())+' based on the site’s usage headers. Resumes automatically.','',false);
+  else if(s.travelUntil>Date.now()) html=box('Shared travel cooldown · '+secs(s.travelUntil-Date.now()),'Live searches stay connected. Starts and results resume together.','',false);
   else if(gate==='verify') html=box('Checking your Trade session','Waiting for the first search to confirm sign-in. Use the eye button to check the page.',btn('login','Open Trade'),false);
   else if(gate==='cap') html=box('At your search cap',plural(queue,'preset')+' waiting for a free slot. '+(s.external?plural(s.external,'outside live tab')+' counted toward the cap. ':'')+'Stop a search or adjust your limits.',btn('settings','Adjust limits'),false);
   else if(queue && E.launchAt(s)>Math.max(s.nextAt,Date.now())) html=box('Waiting for Live Search','The next preset starts at least five seconds after activation.','',false);
@@ -134,7 +137,7 @@ function alerts() {
 function render() {
   const slots=Object.values(s.slots), live=slots.filter(x=>x.status==='live').length, cfg=s.settings;
   const paused=s.until>Date.now(), auth=s.auth;
-  label('summary',plural(s.presets.length,'saved preset')+'  ·  5 seconds between starts'+(s.external?'  ·  '+plural(s.external,'outside live tab'):''));
+  label('summary',plural(s.presets.length,'saved preset')+'  ·  '+(cfg.packed!==false?'One Trade tab':'Individual tabs')+'  ·  5s between starts'+(s.external?'  ·  '+plural(s.external,'outside live tab'):''));
   label('nLive',live);label('limit','/ '+Math.max(0,cfg.cap-(s.external||0)));label('nQueue',s.queue.length);
   for(const [key,id] of [['passed','nPassed'],['skipped','nSkipped']]) label(id,slots.reduce((n,slot)=>n+slot[key],0).toLocaleString());
   setHTML($('session'),auth==='signedIn'?dot('live','Signed in'):auth==='signedOut'?dot('check','Sign in'):dot('off','Check sign-in'));
@@ -146,6 +149,26 @@ function render() {
   $('smart').setAttribute('aria-checked',String(cfg.enabled));
   for(const [id,ms] of [['per',cfg.spacing],['allGap',cfg.globalGap]]) label(id,cfg.enabled&&ms?ms/1000+'s':'Off');
   label('repeats',cfg.enabled?'Skip for 60s':'Off');
+  $('travelPanel').hidden=!connected;
+  const armed=!!s.armed, cooldown=(s.travelUntil||0)-Date.now();
+  const linked=slots.filter(x=>x.grabber && x.allowed);
+  const synced=linked.filter(x=>x.linkedArm && x.status==='live');
+  const interval=slots.find(x=>x.grabber && Number.isFinite(x.interval))?.interval;
+  label('armedState',!armed?'Off':synced.length?'Armed':'Waiting');
+  $('armedState').classList.toggle('on',armed && synced.length>0);
+  label('linkedCount',(armed?synced.length:linked.length)+' / '+slots.length);
+  label('travelTimer',cooldown>0?secs(cooldown):interval==null?'—':interval+'s');
+  $('travelTimer').classList.toggle('busy',cooldown>0);
+  label('armTravel',armed?'Disarm Grabber':'Arm Grabber');
+  $('armTravel').setAttribute('aria-pressed',String(armed));
+  const hint=!slots.length?'Start a search to check the Grabber connection.':
+    !slots.some(x=>x.grabber)?'Open a live result and check that Poe Trade Grabber 5.4.3 or later is running.':
+    !linked.length?'Enable “Allow Noki Trader to arm” in Grabber settings on Trade.':
+    !armed?'Uses the travel mode and interval you set in Grabber.':
+    cooldown>0?'All linked searches share this cooldown.':
+    synced.length<live?'Some live pages have not confirmed Arm. Check the Grabber panel on Trade.':
+    synced.length?(synced.some(x=>x.auto)?'Auto travel is on. The first eligible listing gets the shared cooldown.':'Manual travel is on. Open the matching result to travel.'):'Waiting for a live search.';
+  label('travelHint',hint);
   const matches=s.activity.slice(0,12).map(({id,count,time})=>{
     const p=E.find(s,id);if(!p)return '';
     const when=new Date(time).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'});
@@ -219,6 +242,8 @@ $('save').addEventListener('submit',async e=>{
 function settings() {
   $('prefs').querySelector('.error').textContent='';
   const cfg=s.settings;
+  $('packed').checked=cfg.packed!==false;
+  $('packed').disabled=!!(Object.keys(s.slots).length+s.queue.length);
   $('cap').value=cfg.cap;$('enabled').checked=cfg.enabled;
   $('spacing').value=cfg.spacing/1000;$('globalGap').value=cfg.globalGap/1000;
   $('prefs').showModal();
@@ -226,7 +251,7 @@ function settings() {
 $('limits').addEventListener('submit',async e=>{
   e.preventDefault();
   try {
-    await call({type:'settings',enabled:$('enabled').checked,cap:Number($('cap').value),spacing:Math.round(Number($('spacing').value)*1000),globalGap:Math.round(Number($('globalGap').value)*1000)});
+    await call({type:'settings',packed:$('packed').checked,enabled:$('enabled').checked,cap:Number($('cap').value),spacing:Math.round(Number($('spacing').value)*1000),globalGap:Math.round(Number($('globalGap').value)*1000)});
     $('prefs').close();toast('Limits updated.');
   } catch(err){problem(err);}
 });
@@ -237,6 +262,14 @@ document.addEventListener('click',async e=>{
   const type=b.dataset.cmd,id=b.closest('[data-id]')?.dataset.id;
   try {
     switch(type){
+      case 'arm':
+        if(!e.isTrusted || !connected)return;
+        if(s.armed)return await call({type:'arm',on:false});
+        return $('armDialog').showModal();
+      case 'confirmArm':
+        if(!e.isTrusted || !$('armDialog').open || !connected)return;
+        $('armDialog').close();
+        return await call({type:'arm',on:true});
       case 'dock':
         if(desktop)await desktop.call({type:'dock'});
         else if(webext.sidebarAction?.open)await webext.sidebarAction.open();
@@ -276,7 +309,7 @@ async function init(){
     for(const id of ['session','bulk','import']) $(id).hidden=true;
     const stored=JSON.parse(localStorage.getItem('preview')||'{}');
     if(stored.presets) s.presets=stored.presets;
-    if(stored.settings)s.settings=stored.settings;
+    if(stored.settings)s.settings=E.readSettings(stored.settings);
     if(desktop) {
       desktop.start(async (linked,version)=>{
         if(!linked){

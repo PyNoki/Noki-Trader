@@ -2,7 +2,7 @@
 (() => {
   'use strict';
   const format = 'trade-dashboard-presets';
-  const version = 1;
+  const version = 2;
   const maxBytes = 4 * 1024 * 1024;
   const maxPresets = 500;
   const exactKeys = (obj, keys) => obj && typeof obj === 'object' && !Array.isArray(obj) &&
@@ -17,17 +17,17 @@
 
   function validate(data) {
     if (!exactKeys(data, ['format', 'version', 'settings', 'presets']) ||
-        data.format !== format || data.version !== version || !Array.isArray(data.presets)) {
-      throw Error('Unsupported Trade Dashboard backup. Choose a version 1 JSON backup.');
+        data.format !== format || ![1,version].includes(data.version) || !Array.isArray(data.presets)) {
+      throw Error('Unsupported Trade Dashboard backup. Choose a version 1 or 2 JSON backup.');
     }
     if (data.presets.length > maxPresets) throw Error('A backup can contain at most 500 presets.');
-    const settings = data.settings;
-    const validGap = n => Number.isSafeInteger(n) && n >= 0 && n <= 120000;
-    if (!exactKeys(settings, ['enabled', 'cap', 'spacing', 'globalGap']) ||
-        typeof settings.enabled !== 'boolean' || !Number.isSafeInteger(settings.cap) ||
-        settings.cap < 1 || settings.cap > 30 || !validGap(settings.spacing) || !validGap(settings.globalGap)) {
+    const keys = ['enabled', 'cap', 'spacing', 'globalGap'];
+    if (data.version === version) keys.push('packed');
+    if (!exactKeys(data.settings, keys) || (data.version === 1 && data.settings.cap > 30)) {
       throw Error('The backup contains invalid filter settings.');
     }
+    try { data.settings = TradeEngine.readSettings(data.settings); }
+    catch { throw Error('The backup contains invalid filter settings.'); }
     data.presets.forEach((p, index) => {
       if (!exactKeys(p, ['name', 'url', 'previousUrl', 'originalUrl']) ||
           typeof p.name !== 'string' || !p.name.trim() || p.name.length > 120 || /[\x00-\x1f\x7f]/.test(p.name) ||
@@ -38,9 +38,8 @@
   }
 
   function exportData(s) {
-    const { enabled, cap, spacing, globalGap } = s.settings;
     const data = {
-      format, version, settings: { enabled, cap, spacing, globalGap },
+      format, version, settings: TradeEngine.readSettings(s.settings),
       presets: s.presets.map(({ name, url, previousUrl, originalUrl }) =>
         ({ name, url, previousUrl: previousUrl || '', originalUrl: originalUrl || url })),
     };

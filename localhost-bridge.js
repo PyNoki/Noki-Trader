@@ -34,6 +34,13 @@
       current.postMessage({type:'hello',proof,docNonce});
     }catch {retry();}
   }
+  // A synthetic dashboard event cannot opt a user into a travel session.
+  let armClick=false;
+  window.addEventListener('click',event=>{
+    if(!event.isTrusted || event.target?.closest?.('button')?.id!=='armNow')return;
+    armClick=true;
+    setTimeout(()=>{armClick=false;},0);
+  },true);
   window.addEventListener('noki:request',e=>{
     if(typeof e.detail!=='string'||e.detail.length>9*1024*1024)return;
     let msg;
@@ -44,6 +51,10 @@
       return;
     }
     if(!ready||!Number.isSafeInteger(msg.id)||!msg.cmd)return;
+    if(msg.cmd.type==='arm' && msg.cmd.on===true) {
+      if(!armClick)return signal({id:msg.id,error:'Confirm Arm in the dashboard.'});
+      armClick=false;
+    }
     if(msg.cmd.type==='dock'){
       ext.runtime.sendMessage({type:'openDock',docNonce}).then(
         response=>signal({id:msg.id,error:response?.ok?undefined:response?.error||'Reconnect Noki Trader.'}),

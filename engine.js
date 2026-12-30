@@ -2,9 +2,11 @@
 (() => {
   'use strict';
   const gap = 5000;
+  const defaults = {cap:20, enabled:true, spacing:3000, globalGap:1500, packed:true};
   const blank = () => ({
-    presets: [], settings: { cap: 20, enabled: true, spacing: 3000, globalGap: 1500 },
+    presets: [], settings: {...defaults},
     retryAt: 0, limited: false, nextAt: 0, pressureUntil: 0,
+    armed: false, armSince: 0, travelUntil: 0, lastTravel: null,
     slots: {}, queue: [], external: 0, until: 0, group: null, windowId: null, auth: 'unknown',
     errors: {}, activity: [], held: false
   });
@@ -12,6 +14,15 @@
     if (!Number.isSafeInteger(v) || v < lo || v > hi) throw Error('Enter a whole number from ' + lo + ' to ' + hi + '.');
     return v;
   };
+  // Whitelist portable settings. Older watchlists omit the packed option.
+  function readSettings(input) {
+    const {enabled,cap,spacing,globalGap,packed} = {...defaults,...input};
+    if (typeof enabled !== 'boolean' || typeof packed !== 'boolean') throw Error('Invalid search settings.');
+    return {
+      enabled, cap:integer(cap,1,100), spacing:integer(spacing,0,120000),
+      globalGap:integer(globalGap,0,120000), packed
+    };
+  }
   const active = s => Object.keys(s.slots).length;
   const find = (s,id) => s.presets.find(p => p.id === id);
   function get(s, id) {
@@ -21,8 +32,19 @@
   }
   const config = s => ({
     managed: true, enabled: s.settings.enabled, spacing: s.settings.spacing,
-    globalGap: s.settings.globalGap, until: s.limited ? Number.MAX_SAFE_INTEGER : Math.max(s.pressureUntil,s.until)
+    globalGap: s.settings.globalGap, armed:!!s.armed, armSince:s.armSince||0, travelUntil:s.travelUntil||0,
+    until: s.limited ? Number.MAX_SAFE_INTEGER : Math.max(s.pressureUntil,s.until,s.travelUntil||0)
   });
+  function arm(s,on,now) {
+    if (typeof on !== 'boolean') throw Error('Choose whether to arm travel.');
+    s.armed = on;
+    s.armSince = on ? now : 0;
+    // A fresh session must re-establish its link in each live page.
+    for (const slot of Object.values(s.slots)) {
+      delete slot.linkedArm;
+      delete slot.linkError;
+    }
+  }
   function queue(s, id) {
     get(s,id);
     if (!s.slots[id] && !s.queue.includes(id)) {
@@ -129,7 +151,7 @@
   }
   // A slowly rendered page must not activate near the next preset's start.
   function launchAt(s) {
-    return Math.max(s.nextAt,...Object.values(s.slots).map(slot=>slot.activateBy||0));
+    return Math.max(s.nextAt,s.travelUntil||0,...Object.values(s.slots).map(slot=>slot.activateBy||0));
   }
   async function tick(s,adapter) {
     if (gate(s) !== 'ready' || adapter.now() < launchAt(s)) return;
@@ -139,6 +161,7 @@
       const tab = await adapter.open(p,s);
       if (!tab) { s.queue.unshift(id); return; }
       s.slots[id] = {tab:tab.id, status:'waiting', since:adapter.now(), passed:0, skipped:0, lastAt:0};
+      if (tab.frameKey != null) s.slots[id].frameKey=tab.frameKey;
       if (tab.control) s.slots[id].activateBy=adapter.now()+20000;
       s.group = tab.groupId;
     } catch (error) {
@@ -165,6 +188,7 @@
         break;
       }
       case 'stopAll': {
+        arm(s,false,adapter.now());
         s.queue = [];
         s.held = false;
         for (const id of Object.keys(s.slots)) await stop(s,id,adapter);
@@ -185,15 +209,19 @@
         break;
       }
       case 'pause': s.until = c.on ? adapter.now() + 30000 : 0; break;
-      case 'settings': s.settings = {
-        enabled: c.enabled === true, cap:integer(c.cap,1,30),
-        spacing:integer(c.spacing,0,120000), globalGap:integer(c.globalGap,0,120000)
-      }; break;
+      case 'arm': arm(s,c.on,adapter.now()); break;
+      case 'settings': {
+        const next = readSettings({...s.settings,...c});
+        if (next.packed !== (s.settings.packed ?? defaults.packed) && (active(s) || s.queue.length))
+          throw Error('Stop all searches before changing how Trade pages are opened.');
+        s.settings = next;
+        break;
+      }
       case 'tick': break;
       default: throw Error('Unknown dashboard action.');
     }
     await tick(s,adapter);
     return result;
   }
-  globalThis.TradeEngine = {blank,find,gate,launchAt,tick,command,forget,report,holdRate,retryMs,headroom,config};
+  globalThis.TradeEngine = {blank,readSettings,find,gate,launchAt,tick,command,forget,report,holdRate,retryMs,headroom,config};
 })();

@@ -1,16 +1,46 @@
 // Isolated content script. Page messages can only report bounded feed telemetry.
 (() => {
   'use strict';
+  const child=!!window.top && window.top!==window;
+  const frameKey=child ? window.name.match(/^noki-search-([a-f0-9]{32})$/)?.[1] : null;
+  if(child){
+    try{
+      if(!frameKey || window.parent!==window.top || window.parent.location.origin!==location.origin ||
+         !/^#noki-host-[0-9a-f]{32}$/.test(window.parent.location.hash))return;
+    }catch{return;}
+  }else if(/^#noki-host-[0-9a-f]{32}$/.test(location.hash))return;
   const firefox = typeof browser !== 'undefined' && browser.runtime.getURL('').startsWith('moz-extension:');
   const ext = firefox ? browser : chrome;
   const docNonce = firefox ? crypto.randomUUID() : null;
   let managed = false, auth = '', address = '', host, send, back, note, reset, watch;
   const call = async request => {
+    if(frameKey)request={...request,frameKey};
     const response = await ext.runtime.sendMessage(docNonce ? {...request,docNonce} : request);
     if (!response?.ok) throw Error(response?.error || 'Reload this Trade page to reconnect.');
     return response.value;
   };
   let activateBy=0, readyTimer, started=false, stopped=false, feed='waiting', requireNonce=false;
+  // Only pass a short-lived Arm preference. The optional userscript owns the
+  // trusted opt-in, the shared lock, the listing and its travel controls.
+  const grabKey=frameKey||crypto.randomUUID().replaceAll('-','');
+  let lastFilter='', lastReply='', lastControl;
+  function notifyGrabber(cfg){
+    lastControl={type:'sync',key:grabKey,armed:cfg?.armed===true,until:cfg?.until||0,lease:Date.now()+110000};
+    window.dispatchEvent(new CustomEvent('noki:grabber-control',{detail:JSON.stringify(lastControl)}));
+  }
+  window.addEventListener('noki:grabber-state',event=>{
+    if(!managed || typeof event.detail!=='string' || event.detail.length>512)return;
+    let result;
+    try{result=JSON.parse(event.detail);}catch{return;}
+    if(result?.key!==grabKey || typeof result.allowed!=='boolean' || typeof result.armed!=='boolean')return;
+    const {allowed,armed,auto,until,interval,limited}=result;
+    const state={type:'grabber',allowed,armed,auto:auto===true,until:Number.isSafeInteger(until)?until:0,
+      interval:Number.isFinite(interval)?interval:0,limited:limited===true};
+    const reply=JSON.stringify(state);
+    if(reply===lastReply)return;
+    lastReply=reply;
+    call(state).catch(()=>{lastReply='';});
+  });
   function seekButton() {
     clearTimeout(readyTimer);
     if (!managed || started || stopped || !activateBy || Date.now()>=activateBy || feed!=='waiting') return;
@@ -20,7 +50,8 @@
       call({type:'controlReady'}).then(reply=>{
         if (reply?.waitUntil && managed) {
           // The worker validates the deadline and rate hold again before any click.
-          readyTimer=setTimeout(()=>call({type:'controlReady'}).catch(()=>{}),Math.max(0,reply.waitUntil-Date.now()));
+          activateBy=reply.waitUntil+5000;
+          readyTimer=setTimeout(seekButton,Math.max(0,reply.waitUntil-Date.now()));
         }
       }).catch(()=>{});
       return;
@@ -39,10 +70,19 @@
     } catch { return 'error'; }
   }
   function configure(cfg) {
+    const wasManaged=managed;
     managed = cfg?.managed === true;
     const {activateBy:deadline,requireNonce:bound,...filter}=cfg||{};
     if (bound) requireNonce=true;
-    window.dispatchEvent(new CustomEvent('noktd:config',{detail:JSON.stringify(managed?filter:{managed:false})}));
+    if(managed||wasManaged){
+      if(!lastControl || lastControl.armed!==!!cfg?.armed || lastControl.until!==cfg?.until)lastReply='';
+      notifyGrabber(managed?filter:null);
+    }
+    const detail=JSON.stringify(managed?filter:{managed:false});
+    if(detail!==lastFilter){
+      lastFilter=detail;
+      window.dispatchEvent(new CustomEvent('noktd:config',{detail}));
+    }
     if (!managed) {clearTimeout(readyTimer);activateBy=0;}
     else if (deadline && !started && !stopped) {
       activateBy=deadline;
@@ -99,7 +139,7 @@
     document.documentElement.append(host);
   }
   function display() {
-    if (!document.documentElement) return;
+    if (child || !document.documentElement) return;
     const trade = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?trade2?(?:\/|$)/i.test(location.pathname);
     if (!trade) { if (host) host.hidden=true; return; }
     if (!host) build();
@@ -132,7 +172,11 @@
   }
   window.addEventListener('pageshow',()=>{address=auth='';sync();});
   document.addEventListener('visibilitychange',()=>{if (!document.hidden) sync();});
-  document.addEventListener('DOMContentLoaded',sync);
+  document.addEventListener('DOMContentLoaded',()=>{
+    sync();
+    if(managed && lastControl)notifyGrabber(lastControl);
+  });
+  window.addEventListener('pagehide',()=>{if(managed)notifyGrabber(null);});
   sync();
-  watch=setInterval(sync,2000);
+  watch=setInterval(sync,child?10000:2000);
 })();

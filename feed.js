@@ -1,6 +1,7 @@
 // MAIN world, document_start. Observe sockets created by the site's own live search.
 (() => {
   'use strict';
+  if (window.top && window.top!==window && !/^noki-search-[0-9a-f]{32}$/.test(window.name)) return;
   const installed = Symbol.for('noktd.feed.v1');
   if (window[installed] || !/^(?:www\.)?pathofexile2?\.com$/i.test(location.host)) return;
   window[installed] = true;
@@ -11,6 +12,7 @@
   const seen = new Map(); // Bounded and local to this page. Never publish IDs.
   const onSearch = () => /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?trade2?\/search\/poe2(?:\/|$)/i.test(location.pathname);
   const positive = n => Number.isFinite(n) && n > 0 ? n : 0;
+  let travelUntil=0;
   let config = null, limited = '', idle = 'waiting', unavailable = false;
   let passed = 0, skipped = 0, lastAt = 0, lastGap = 0, duplicate = false;
   let timer = 0, reported = 0;
@@ -28,8 +30,9 @@
     function include(time, why) {
       if (time > now && time > until) { until = time; reason = why; }
     }
+    include(travelUntil,'travel');
     include(config.until, 'pause');
-    if (config.enabled) {
+    if (config.enabled || config.armed) {
       // Honor the Grabber's existing deadlines, never change its settings or locks.
       const request = readJSON('poe_topteleport_click_lock_v1');
       const ts = Number(request?.ts);
@@ -42,6 +45,8 @@
       }
       const manual = Number(read('poe2_live_cooldown_manual'));
       if (manual <= now + HOUR) include(manual, 'manual');
+    }
+    if(config.enabled){
       if (socket?.accepted) include(socket.accepted + config.spacing, 'spacing');
       if (config.globalGap) {
         const shared = Number(read(GAP_KEY));
@@ -201,11 +206,14 @@
       return;
     }
     if (data?.managed !== true || !onSearch()) return;
+    const starting=!config;
+    travelUntil=positive(data.travelUntil);
     config = {
+      armed: data.armed===true,
       enabled: data.enabled === true, spacing: positive(data.spacing),
       globalGap: positive(data.globalGap), until: positive(data.until),
     };
     duplicate = false;
-    report(true);
+    if(starting || sockets.size || unavailable || limited)report(true);
   });
 })();

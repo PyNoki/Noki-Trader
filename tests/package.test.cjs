@@ -74,7 +74,7 @@ test('default build ships only runtime files and matching release metadata', t =
   assert.deepEqual(JSON.parse(files.get('channel.json')), { repository: '' });
   const expected = ['README.md', 'manifest.json', 'dashboard.html', 'desk.css', 'desk.js',
     'links.js', 'engine.js', 'worker.js', 'bridge.js', 'session.js', 'feed.js',
-    ...['live-control.js', 'backup.js', 'updates.js', 'update-panel.js', 'desktop-client.js', 'localhost-bridge.js', 'desktop-panel.js'].filter(file => fs.existsSync(path.join(root, file))),
+    ...['live-control.js', 'trade-host.js', 'backup.js', 'updates.js', 'update-panel.js', 'desktop-client.js', 'localhost-bridge.js', 'desktop-panel.js'].filter(file => fs.existsSync(path.join(root, file))),
     ...fs.readdirSync(path.join(root, 'icons')).filter(file => file.endsWith('.png')).map(file => 'icons/' + file)];
   assert.deepEqual([...files.keys()].sort(), [...expected, 'channel.json'].sort());
   for (const file of expected) assert.deepEqual(files.get(file), fs.readFileSync(path.join(root, file)));

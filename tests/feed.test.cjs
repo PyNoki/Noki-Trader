@@ -264,3 +264,29 @@ test('only same-origin trade HTTP 429s latch, and unavailable storage is safe', 
   assert.equal(tab.latest().skipped, 2);
   assert.equal(socket.received.length, 2);
 });
+
+test('a shared travel deadline blocks new results even with smart spacing disabled',()=>{
+  const a=fixture(), b=fixture();
+  const x=a.socket(), y=b.socket();
+  for(const tab of [a,b])tab.config({enabled:false,armed:true,travelUntil:start+12000,until:start+12000});
+  for(const socket of [x,y]){
+    socket.message({auth:true});
+    socket.batch('blocked');
+    assert.equal(socket.received.length,1);
+  }
+  for(const tab of [a,b]){
+    tab.advance(12000);
+    assert.equal(tab.latest().status,'live');
+    assert.equal(tab.latest().skipped,1);
+  }
+  y.batch('new');
+  assert.equal(y.received.length,2);
+  assert(!y.received.some(msg=>msg.includes('blocked')));
+});
+
+test('a settings change before the first socket does not inject a second waiting report',()=>{
+  const tab=fixture();
+  tab.config();
+  tab.config({armed:true});
+  assert.equal(tab.reports.length,1);
+});

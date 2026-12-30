@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { gzipSync } = require('node:zlib');
 require('../links.js');
 require('../engine.js');
-const { blank, command, gate, report, find, config, holdRate, retryMs } = globalThis.TradeEngine;
+const { blank, readSettings, command, gate, report, find, config, holdRate, retryMs, launchAt } = globalThis.TradeEngine;
 
 // Simulate the worker's serialized calls, a clock and tab lifecycle without Chrome.
 async function fixture(count, delay = 0) {
@@ -183,7 +183,7 @@ test('duplicate saves and invalid settings leave presets and settings intact', a
   const url = find(s, id).liveUrl;
   assert.deepEqual(await send('save', { url, dedupe: true }), { id, duplicate: true });
   await assert.rejects(send('save', { id: second, url }), /Already saved/);
-  for (const cap of [0, 31, 1.5]) await assert.rejects(send('settings', { ...s.settings, cap }));
+  for (const cap of [0, 101, 1.5]) await assert.rejects(send('settings', { ...s.settings, cap }));
   assert.deepEqual(s, original);
 });
 
@@ -231,4 +231,158 @@ test('reports add only new activity, sanitize fields, bound history and ignore c
   await send('delete', { id });
   assert.deepEqual(s.activity, []);
   assert.equal(find(s, id), undefined);
+});
+
+test('legacy settings gain packed mode without copying runtime fields and partial edits respect active searches', async () => {
+  const { s, ids, send, update, advance } = await fixture(2);
+  assert.equal(s.settings.cap, 20);
+  assert.equal(s.settings.packed, true);
+  const legacy = { cap:30, enabled:false, spacing:500, globalGap:0 };
+  assert.deepEqual(readSettings({ ...legacy, armed:true, travelUntil:123 }), { ...legacy, packed:true });
+  s.settings = legacy;
+  await send('settings', {cap:100});
+  assert.deepEqual(s.settings,{ ...legacy, cap:100, packed:true });
+  await send('settings',{packed:false});
+  await send('settings',legacy);
+  assert.deepEqual(s.settings, { ...legacy, packed:false });
+  for (const packed of [1,0,null,'true']) await assert.rejects(send('settings',{packed}));
+  await send('startAll');
+  assert.equal('frameKey' in s.slots[ids[0]],false);
+  await assert.rejects(send('settings',{packed:true,cap:9}),/Stop all/);
+  assert.equal(s.settings.cap,30);
+  await send('settings',{cap:25});
+  assert.equal(s.settings.cap,25);
+  update(ids[0],'live');
+  await send('stop',{id:ids[0]});
+  assert.deepEqual(s.slots,{});
+  assert.deepEqual(s.queue,[ids[1]]);
+  await assert.rejects(send('settings',{packed:true}),/Stop all/);
+  advance(5000);
+  await send('tick');
+  assert.deepEqual(s.queue,[]);
+  await assert.rejects(send('settings',{packed:true}),/Stop all/);
+  await send('stopAll');
+  await send('settings',{packed:true});
+  assert.equal(s.settings.packed,true);
+});
+
+test('100 packed searches use independent frame keys, stay live together and launch five seconds apart', async () => {
+  const { s, ids, send, opened, closed, adapter, advance, update } = await fixture(100,125);
+  const open = adapter.open;
+  adapter.open = async p => {
+    await open(p);
+    return {id:7, groupId:51, frameKey:'frame-' + p.id, control:true};
+  };
+  await send('settings',{cap:100});
+  await send('startAll');
+  for (const [index,id] of ids.entries()) {
+    const slot = s.slots[id];
+    assert.equal(slot.tab,7);
+    assert.equal(slot.frameKey,'frame-'+id);
+    assert.equal(slot.activateBy,adapter.now()+20000);
+    if (index) assert.equal(opened[index].start-opened[index-1].start,5125);
+    update(id,'live',{passed:index+1});
+    advance(4999);
+    await send('tick');
+    assert.equal(opened.length,index+1);
+    advance(1);
+    await send('tick');
+  }
+  assert.equal(Object.keys(s.slots).length,100);
+  assert.deepEqual(s.queue,[]);
+  assert.deepEqual(opened.map(p=>p.id),ids);
+  advance(3600000);
+  await send('startAll');
+  assert.equal(opened.length,100);
+  assert.deepEqual(closed,[]);
+  for (const [i,id] of ids.entries()) {
+    assert.equal(s.slots[id].status,'live');
+    assert.equal(s.slots[id].passed,i+1);
+  }
+  await send('stop',{id:ids[49]});
+  assert.deepEqual(closed,[{id:ids[49],tab:7}]);
+  assert.equal(Object.keys(s.slots).length,99);
+});
+
+test('arming and rearming clear stale page links without resetting the shared cooldown', async () => {
+  const { s, ids, send, update, adapter, advance, closed } = await fixture(2);
+  assert.equal(s.armed,false);
+  assert.equal(s.armSince,0);
+  assert.equal(s.travelUntil,0);
+  assert.equal(s.lastTravel,null);
+  await send('startAll');
+  update(ids[0],'live');
+  advance(5000);
+  await send('tick');
+  update(ids[1],'live');
+  const snapshot = structuredClone(s);
+  for (const on of [1,null,undefined,'false']) await assert.rejects(send('arm',{on}));
+  assert.deepEqual(s,snapshot);
+  const until = adapter.now()+12000;
+  s.travelUntil=until;
+  s.lastTravel={time:adapter.now()};
+  for (const on of [true,true,false,false,true]) {
+    const previous = s.armSince;
+    for (const slot of Object.values(s.slots)) Object.assign(slot,{linkedArm:previous, linkError:'stale'});
+    advance(100);
+    await send('arm',{on});
+    assert.equal(config(s).armed,on);
+    assert.equal(config(s).armSince,on?adapter.now():0);
+    assert.equal(config(s).travelUntil,until);
+    assert.equal(config(s).until,until);
+    assert.ok(s.lastTravel);
+    for (const slot of Object.values(s.slots)) {
+      assert.equal(slot.linkedArm,undefined);
+      assert.equal(slot.linkError,undefined);
+      assert.equal(slot.status,'live');
+    }
+  }
+  assert.equal(closed.length,0);
+  await send('stopAll');
+  assert.equal(s.armed,false);
+  assert.equal(s.armSince,0);
+  assert.equal(s.travelUntil,until);
+  assert.equal(closed.length,2);
+});
+
+test('shared travel cooldown pauses launches, preserves live pages and obeys longer holds', async () => {
+  const {s,ids,send,advance,adapter,opened,closed,update} = await fixture(4);
+  await send('startAll');
+  update(ids[0],'live');
+  const now=adapter.now();
+  s.travelUntil=now+12000;
+  assert.equal(launchAt(s),now+12000);
+  assert.equal(config(s).until,now+12000);
+  s.pressureUntil=now+25000;
+  assert.equal(config(s).until,now+25000);
+  await send('pause',{on:true});
+  assert.equal(config(s).until,now+30000);
+  await send('pause',{on:false});
+  s.pressureUntil=0;
+  advance(11999);
+  await send('tick');
+  assert.equal(opened.length,1);
+  assert.equal(s.slots[ids[0]].status,'live');
+  assert.deepEqual(s.queue,ids.slice(1));
+  advance(1);
+  await send('tick');
+  assert.equal(opened.length,2);
+  s.travelUntil=adapter.now()+1000;
+  assert.equal(launchAt(s),adapter.now()+5000);
+  s.held=true;
+  advance(5000);
+  await send('tick');
+  assert.equal(gate(s),'hold');
+  assert.equal(opened.length,2);
+  s.travelUntil=adapter.now()+12000;
+  holdRate(s,2000,adapter.now());
+  assert.equal(config(s).until,Number.MAX_SAFE_INTEGER);
+  advance(2000);
+  await send('resume');
+  assert.equal(config(s).until,s.travelUntil);
+  assert.equal(opened.length,2);
+  advance(10000);
+  await send('tick');
+  assert.equal(opened.length,3);
+  assert.deepEqual(closed,[]);
 });

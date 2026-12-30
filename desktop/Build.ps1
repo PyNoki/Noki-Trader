@@ -29,7 +29,7 @@ $fileVersion = "$version.0"
 $assets = @(
     'manifest.json', 'README.md', 'channel.json', 'bridge.js', 'dashboard.html',
     'desk.css', 'desk.js', 'engine.js', 'feed.js', 'links.js', 'session.js', 'worker.js',
-    'backup.js', 'live-control.js', 'updates.js', 'update-panel.js',
+    'backup.js', 'live-control.js', 'trade-host.js', 'updates.js', 'update-panel.js',
     'desktop-client.js', 'localhost-bridge.js', 'desktop-panel.js'
 )
 $icons = Get-Item -LiteralPath (Join-Path $root 'icons')
