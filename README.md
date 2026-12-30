@@ -45,13 +45,14 @@ Starts are at least five seconds apart. Each managed page has up to 20 seconds t
 
 The connector works without a travel script. **Passed** counts listings that made it through the filter. It does not count trips or confirm that a seller is available.
 
-For Poe Trade Grabber 5.4.4 or later, set this up once in the same browser profile.
+Install Poe Trade Grabber separately in the same browser profile. To link your searches, follow these steps.
 
-1. Open a managed search with the eye button. Choose the travel mode and interval in Grabber, enable **Allow Noki Trader to arm** and save. Grabber is a separate install. If the controls are missing at the top of a filtered Trade page, check that Tampermonkey and Poe Trade Grabber are enabled for that site in this browser profile.
-2. Select **Arm Grabber** in the dashboard. Leave **Arm on future starts in this browser** checked to remember this choice, or clear it for just this session. When remembered, starting one preset or pressing **Start all** arms new searches as they go live. Opening the dashboard alone does not start a search.
-3. Check the Travel panel. **Armed** means every live search has acknowledged Arm. **Partial** means some have. The **Not armed** status filter lists live pages missing acknowledgement. Use the eye icon to open a problem page and check the script or its permission. A sleeping or disconnected page may lose its acknowledgement. **Auto** means the next start will arm Grabber.
+1. Start a search and select **Link on Trade** in the Travel panel. If the panel says **Check Grabber on Trade**, check that Tampermonkey and Poe Trade Grabber are enabled on the Trade site.
+2. In Grabber 5.4.5 or later, click **Noki Off** on the compact bar to switch it on. On the expanded bar, use **Allow Noki Trader to arm**. In 5.4.4, open Settings, check that option and save. The permission applies to Trade tabs on the same site in this profile. Choose your travel mode and interval in Grabber.
+3. In the dashboard, switch **Arm Grabber** on and confirm. Leave **Arm on future starts in this browser** checked to arm new searches when they go live, or clear it for this session only. Opening the dashboard alone does not start searches.
+4. Check the Travel panel. **Needs link** means a live tab still needs Grabber or its permission. **Armed** means every live search has acknowledged Arm. **Partial** means some have. The **Not armed** filter lists live pages missing acknowledgement. A sleeping or disconnected page may lose its acknowledgement.
 
-**Disarm Grabber** clears the remembered choice while leaving searches connected. **Stop all** disarms the session and closes the managed pages, keeping your choice for the next start. Use **Disable auto-arm** to clear it while idle. Backups cannot enable it.
+Switch **Arm Grabber** off to disarm all managed searches and clear the remembered choice. Live Search stays connected. Turning **Noki** off on Trade revokes the site's permission while keeping the dashboard preference. **Stop all** closes the managed pages and keeps your preference for next time. Switch **Auto-arm** off to clear it while idle. Restoring a backup cannot enable it.
 
 Grabber records existing results before activation, including items inside a hidden panel. It waits for a live feed and an enabled travel button on the newest result. A previously displayed item, a skipped batch or an older item below a loading listing is ineligible. If Grabber loads late, results already present when it first sees the page are treated as existing items.
 

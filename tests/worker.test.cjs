@@ -745,6 +745,30 @@ test('Firefox localhost connector authenticates with the proof, binds dock to it
 
 const grabber = until => ({type:'grabber',allowed:true,armed:true,auto:true,interval:12,until,limited:false});
 
+for(const firefox of [false,true]){
+  test((firefox?'Firefox':'Chrome')+' forwards Grabber permission changes without restarting Live Search',async()=>{
+    const b=browser({firefox,documentIds:!firefox});
+    b.chrome.storage.local.data.saved.armOnStart=true;
+    const {dash,first,ids:[id]}=await prepare(b,1);
+    const button=liveButton(),page=await b.bridge(first,button);
+    await b.advance(260);
+    await page.report({status:'live'});
+    const key=page.links.at(-1).key;
+    for(const [quickToggle,allowed] of [[undefined,false],[true,false],[true,true],[true,false]]){
+      await page.grab({...grabber(0),key,quickToggle,allowed,armed:allowed});
+      const slot=(await b.state(dash)).slots[id];
+      assert.equal(slot.quickToggle,!!quickToggle);
+      assert.equal(slot.allowed,allowed);
+      assert.equal(slot.linkedArm,allowed);
+      assert.equal(slot.status,'live');
+    }
+    await b.call(dash,{type:'arm',on:false});
+    assert.equal((await b.state(dash)).slots[id].status,'live');
+    assert.equal(button.clicks,1);
+    assert.deepEqual(b.removed,[]);
+  });
+}
+
 async function connectChild(b,frame,passed=1) {
   const hello=await b.child(frame,{type:'hello'});
   assert.equal(hello?.value?.managed,true);

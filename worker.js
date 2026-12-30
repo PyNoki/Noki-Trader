@@ -580,6 +580,7 @@ async function content(s,c,sender,received=Date.now(),knownTab) {
     slot.grabberAt=received;
     slot.grabber=true;
     slot.allowed=c.allowed===true;
+    slot.quickToggle=c.quickToggle===true;
     slot.auto=c.auto===true;
     slot.linkedArm=slotConfig(s,slot).armed && slot.allowed && c.armed===true;
     if(Number.isFinite(c.interval) && c.interval>=0 && c.interval<=3600)slot.interval=c.interval;

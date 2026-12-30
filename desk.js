@@ -87,7 +87,7 @@ function displayState(p) {
     if(s.travelUntil>Date.now())return ['queued','Cooldown'];
     if(Math.max(s.until,s.pressureUntil)>Date.now()) return ['queued','Paused'];
     if(slot.until>Date.now() && ['manual','travel'].includes(slot.reason)) return ['queued','Cooldown'];
-    if(s.armed && !confirmed(slot))return ['check',!slot.grabber?'No Grabber':!slot.allowed?'Allow Arm':'Arm pending'];
+    if(s.armed && !confirmed(slot))return ['check',!slot.grabber?'No Grabber':!slot.allowed?'Link Grabber':'Arm pending'];
     return ['live',s.armed?'Armed':'Live'];
   }
   const issue={signedOut:'Sign in',limited:'Rate hold',closed:'Disconnected',error:'Check Trade'}[slot.status];
@@ -101,12 +101,15 @@ const outbound=(url,text,css='')=>'<a class="btn quiet '+css+'" href="'+esc(url)
 function row(p,state,text) {
   const slot=s.slots[p.id], on=!!slot||s.queue.includes(p.id);
   const error=s.errors[p.id], title=error||p.league;
+  const status=text==='Link Grabber' || text==='No Grabber' ?
+    '<button class="linkState" data-cmd="view" title="Open this search to link Grabber on Trade">'+esc(text)+ico('eye')+'</button>' :
+    dot(state,text);
   const currency=p.price.currency;
   const coin=currency?'<i class="coin '+(currency==='divine'?'amber':currency==='exalted'?'blue':'lilac')+'"></i>':'';
   return '<div class="row" data-id="'+p.id+'"><div><button class="title ellipsis" data-cmd="edit" title="'+esc(p.name)+'">'+esc(p.name)+'</button>'+
     '<small class="ellipsis '+(error?'danger':'')+'" title="'+esc(title)+'">'+esc(title)+'</small></div>'+
     '<div class="price">'+coin+'<span class="ellipsis" title="'+esc(price(p))+'">'+esc(price(p))+'</span></div>'+
-    '<div class="state">'+dot(state,text)+'</div><div class="passed" title="'+(slot?.skipped||0)+' filtered">'+(slot?slot.passed.toLocaleString():'—')+'</div>'+
+    '<div class="state">'+status+'</div><div class="passed" title="'+(slot?.skipped||0)+' filtered">'+(slot?slot.passed.toLocaleString():'—')+'</div>'+
     '<div class="flex toolsRow">'+tool('view','eye','View live results',!slot)+tool('edit','edit','Edit preset and links')+outbound(p.url,'','icon')+
     '<button class="switch" data-cmd="'+(on?'stop':'start')+'" aria-label="Toggle '+esc(p.name)+'" title="'+(on?'Stop':'Start')+' search" role="switch" aria-checked="'+on+'" '+((on?connected:canStart())?'':'disabled')+'></button></div></div>';
 }
@@ -176,19 +179,31 @@ function render() {
   const linked=slots.filter(x=>x.grabber && x.allowed);
   const synced=linked.filter(confirmed);
   const interval=slots.find(x=>x.grabber && Number.isFinite(x.interval))?.interval;
-  label('armedState',!armed?(s.armOnStart?'Auto':'Off'):synced.length===live && live?'Armed':synced.length?'Partial':'Waiting');
+  const blocked=Object.entries(s.slots).find(([,slot])=>slot.status==='live' && (!slot.grabber || !slot.allowed));
+  const requested=armed || !!s.armOnStart;
+  const needsLink=!!blocked && armed;
+  const link=$('linkGrabber');
+  link.hidden=!blocked;
+  link.dataset.id=blocked?.[0]||'';
+  label('linkGrabber',blocked?.[1].grabber?'Link on Trade':'Check Grabber on Trade');
+  label('armedState',!armed?(s.armOnStart?'Auto':'Off'):synced.length===live && live?'Armed':synced.length?'Partial':needsLink?'Needs link':'Waiting');
+  $('armedState').classList.toggle('needsLink',needsLink && !synced.length);
   $('armedState').classList.toggle('on',armed && synced.length>0);
   label('linkedCount',(armed?synced.length:linked.length)+' / '+slots.length);
   label('travelTimer',cooldown>0?secs(cooldown):interval==null?'—':interval+'s');
   $('travelTimer').classList.toggle('busy',cooldown>0);
-  label('armTravel',armed?'Disarm Grabber':s.armOnStart?'Disable auto-arm':'Arm Grabber');
+  label('armLabel',!armed && s.armOnStart?'Auto-arm':'Arm Grabber');
+  label('armValue',requested?'On':'Off');
+  $('armTravel').title=requested?'Disarm Grabber and keep searches live':'Arm Grabber for managed searches';
   $('armTravel').disabled=!canStart()&&!armed&&!s.armOnStart;
-  $('armTravel').setAttribute('aria-pressed',String(armed || !!s.armOnStart));
+  $('armTravel').setAttribute('aria-checked',String(requested));
   const hint=!armed && s.armOnStart?'Grabber will arm when you start a search.':
     !slots.length && armed?'New live searches will arm as they connect.':
     !slots.length?'Start a search to check the Grabber connection.':
-    !slots.some(x=>x.grabber)?(cfg.packed?'Switch to individual Trade tabs if Grabber is missing.':'Check that Tampermonkey is running Poe Trade Grabber 5.4.4 or later in this browser.'):
-    !linked.length?'Enable “Allow Noki Trader to arm” in Grabber settings on Trade.':
+    blocked && !blocked[1].grabber?(cfg.packed?'Switch to individual Trade tabs if Grabber is missing.':'Check that Tampermonkey is running Poe Trade Grabber in this browser.'):
+    blocked && blocked[1].quickToggle?'Switch Noki on in the Grabber bar at the top of Trade. This links all tabs on that site.':
+    blocked?'Expand Grabber on Trade. Open Settings, turn on “Allow Noki Trader to arm” and save. Update Grabber for the quick switch.':
+    !live?'Waiting for Live Search to connect.':
     !armed?'Uses the travel mode and interval you set in Grabber.':
     cooldown>0?'All linked searches share this cooldown.':
     synced.length<live?'Use the “Not armed” filter to see which live searches still need Arm.':

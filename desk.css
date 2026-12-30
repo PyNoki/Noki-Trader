@@ -216,11 +216,22 @@ label.check{display:flex;align-items:center;gap:8px;margin-top:23px}
 #appStatus{margin-top:13px;overflow-wrap:anywhere}
 #travelPanel dl{padding:15px 0;gap:9px}
 #travelPanel .tag.on{color:var(--mint);border-color:#36785e;background:#19382b}
-#travelPanel button[aria-pressed=true]{color:var(--mint);border-color:#37735e;background:#1c392f}
+#armTravel{min-height:42px;padding-inline:11px;gap:7px}
+#armValue{font-size:12px;color:var(--muted)}
+.armTrack{width:30px;height:18px;display:flex;border-radius:12px;background:#465762;padding:3px;flex:none}
+.armTrack::before{content:"";width:12px;height:12px;background:#e8eff5;border-radius:50%}
+#armTravel[aria-checked=true] .armTrack{justify-content:flex-end;background:var(--mint)}
+#armTravel[aria-checked=true] .armTrack::before{background:#102b26}
+#armTravel[aria-checked=true] #armValue{color:var(--mint)}
+#travelPanel .tag.needsLink{color:var(--amber);border-color:#604c34;background:#2c251b}
+#linkGrabber{color:var(--mint);border-color:#37735e;background:#1c392f;margin-top:9px}
+#linkGrabber:hover{background:#23463b}
+.row .linkState{color:var(--amber);font-size:12px;min-height:28px;padding:0 5px;border:1px solid #604c34;background:#2c251b;gap:4px}
+.row .linkState:hover{background:#423321}
+.row .linkState svg{width:13px;height:13px}
+#travelPanel .tag{display:inline-block;white-space:nowrap}
 #travelPanel #travelHint{margin-top:11px;font-size:12px;color:#a7b8c4}
 #armDialog p{margin-top:14px;color:#c6d4db}
-#armDialog .risk{color:var(--amber)}
-#armDialog a{color:inherit}
 #travelTimer.busy{color:var(--amber)}
 @media(min-width:761px) and (max-width:1160px){aside:has(#travelPanel:not([hidden])){grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:760px){aside{grid-template-columns:1fr}}

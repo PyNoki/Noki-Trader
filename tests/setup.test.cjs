@@ -5,6 +5,7 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const vm = require('node:vm');
 const source = readFileSync(join(__dirname, '..', 'desktop-panel.js'), 'utf8');
+const html = readFileSync(join(__dirname, '..', 'dashboard.html'), 'utf8');
 const app = {
   version: '0.3.1', status: 'idle',
   folder: 'C:\\Test App\\Connector', firefoxFolder: 'C:\\Test App\\Firefox Connector',
@@ -179,14 +180,33 @@ test('the dashboard rejects an update while a search is queued', async () => {
 // Load the real dashboard and connector panel together so both button states
 // and the outgoing command guard are exercised, including connection races.
 async function dashboard(browser, { installed='0.4.5', loaded='0.4.4', preview }={}) {
-  const elements=new Map(), requests=[];
+  const elements=new Map(), requests=[], listeners={};
   const $=id=>{
     if(!elements.has(id))elements.set(id,{
-      value:'', classList:{toggle(){}}, addEventListener(){}, contains(){return false;},
-      setAttribute(key,value){this[key]=value;}, removeAttribute(key){delete this[key];}
+      id, dataset:{}, value:'', classList:{toggle(){}}, addEventListener(){}, contains(){return false;},
+      set textContent(text){this.text=String(text);}, get textContent(){return this.text??'';},
+      showModal(){this.open=true;}, close(){this.open=false;},
+      closest(selector){
+        if(selector==='[data-cmd]' && this.dataset.cmd)return this;
+        if(selector==='[data-id]' && this.dataset.id)return this;
+        return null;
+      },
+      setAttribute(key,value){
+        if(key.startsWith('data-'))this.dataset[key.slice(5)]=String(value);
+        this[key]=String(value);
+      },
+      removeAttribute(key){
+        if(key.startsWith('data-'))delete this.dataset[key.slice(5)];
+        delete this[key];
+      }
     });
     return elements.get(id);
   };
+  for(const [tag,id] of html.matchAll(/<button\b[^>]*\bid="([^"]+)"[^>]*>/g)){
+    for(const [,key,value] of tag.matchAll(/\s(data-cmd|role|aria-checked)="([^"]+)"/g))$(id).setAttribute(key,value);
+    $(id).hidden=/\shidden\b/.test(tag);
+  }
+  const click=(id,isTrusted=true)=>listeners.click({target:$(id),isTrusted});
   const host={version:installed,status:'idle',startupConfigured:true};
   const desktop={
     start(status,snapshot){this.status=status;this.snapshot=snapshot;},
@@ -199,7 +219,8 @@ async function dashboard(browser, { installed='0.4.5', loaded='0.4.4', preview }
   const context=vm.createContext({
     NokiDesktop:desktop,window:new EventTarget(),CustomEvent,TextEncoder,
     navigator:{userAgent:agents[browser]},setTimeout(){},clearTimeout(){},setInterval(){},
-    document:{getElementById:$,querySelectorAll:()=>[],querySelector:()=>null,addEventListener(){}},
+    document:{getElementById:$,querySelectorAll:()=>[],querySelector:()=>null,
+      addEventListener(name,callback){listeners[name]=callback;}},
     localStorage:{getItem:key=>key==='preview'?JSON.stringify(preview):null,removeItem(){}}
   });
   const load=file=>vm.runInContext(readFileSync(join(__dirname,'..',file),'utf8'),context,{filename:file});
@@ -211,7 +232,7 @@ async function dashboard(browser, { installed='0.4.5', loaded='0.4.4', preview }
   load('desktop-panel.js');
   await desktop.status(true,loaded);
   await settle();
-  return {$,desktop,host,requests,state,call:context.call};
+  return {$,desktop,host,requests,state,click,call:context.call};
 }
 
 for(const browser of ['chrome','firefox']){
@@ -275,3 +296,97 @@ test('the preview migration keeps older limits without restoring the one-tab def
     assert.equal(settings.spacing,4000);
   }
 });
+
+test('the Arm dialog keeps explicit consent without a separate site warning',()=>{
+  const dialog=html.match(/<dialog id="armDialog"[^>]*>[\s\S]*?<\/dialog>/)?.[0];
+  assert.ok(dialog);
+  assert.doesNotMatch(dialog,/GGG|terms-of-use|risk your account|class="risk"/i);
+  assert.match(dialog,/id="armNow"[^>]*data-cmd="confirmArm"/);
+  assert.match(dialog,/id="armOnStart"/);
+  assert.match(dialog,/data-cmd="close"/);
+});
+
+const liveSlot=()=>({status:'live',since:Date.now(),passed:0,skipped:0,grabberAt:Date.now()});
+for(const browser of ['chrome','firefox']){
+  test(browser+' requires trusted confirmation and switching off leaves the searches open',async()=>{
+    const {$,desktop,requests,state,click}=await dashboard(browser,{loaded:'0.4.6',installed:'0.4.6'});
+    state.auth='signedIn';
+    state.slots.a=liveSlot();
+    desktop.snapshot(state);
+    assert.equal($('armTravel').role,'switch');
+    assert.equal($('armTravel')['aria-checked'],'false');
+    assert.equal($('armValue').textContent,'Off');
+    assert.equal($('armedState').textContent,'Off');
+    await click('armNow');
+    await click('armTravel',false);
+    assert.ok(!$('armDialog').open);
+    await click('armTravel');
+    assert.equal($('armDialog').open,true);
+    await click('armNow',false);
+    assert.deepEqual(requests,[]);
+    assert.equal($('armDialog').open,true);
+    $('armOnStart').checked=true;
+    await click('armNow');
+    assert.equal($('armDialog').open,false);
+    assert.deepEqual(structuredClone(requests),[{type:'arm',on:true,remember:true}]);
+    await click('armNow');
+    for(const armed of [true,false]){
+      Object.assign(state,{armed,armOnStart:true});
+      desktop.snapshot(state);
+      assert.equal($('armTravel')['aria-checked'],'true');
+      assert.equal($('armValue').textContent,'On');
+      await click('armTravel');
+      assert.ok(!$('armDialog').open);
+    }
+    // Disarm and disable auto-arm each send exactly one preference change.
+    assert.deepEqual(structuredClone(requests.slice(1)),[{type:'arm',on:false},{type:'arm',on:false}]);
+    state.armOnStart=false;
+    desktop.snapshot(state);
+    assert.equal($('armTravel')['aria-checked'],'false');
+    assert.equal($('armedState').textContent,'Off');
+    assert.equal($('nLive').textContent,'1');
+  });
+
+  test(browser+' links the first blocked live tab and requires a fresh acknowledgement for Armed',async()=>{
+    const {$,desktop,requests,state,click}=await dashboard(browser,{loaded:'0.4.6',installed:'0.4.6'});
+    Object.assign(state,{auth:'signedIn',armed:true});
+    state.slots.a={...liveSlot(),grabber:true,allowed:false,linkedArm:true};
+    state.slots.b=liveSlot();
+    desktop.snapshot(state);
+    assert.equal($('armTravel')['aria-checked'],'true');
+    assert.equal($('armedState').textContent,'Needs link');
+    assert.equal($('linkGrabber').hidden,false);
+    assert.equal($('linkGrabber').dataset.cmd,'view');
+    assert.equal($('linkGrabber').dataset.id,'a');
+    assert.equal($('linkedCount').textContent,'0 / 2');
+    assert.match($('travelHint').textContent,/Settings.*Allow Noki Trader to arm/i);
+    state.slots.a.quickToggle=true;
+    desktop.snapshot(state);
+    assert.match($('travelHint').textContent,/switch Noki on.*Grabber bar/i);
+    assert.doesNotMatch($('travelHint').textContent,/Settings/i);
+    assert.equal($('armedState').textContent,'Needs link');
+    assert.equal($('linkGrabber').textContent,'Link on Trade');
+    await click('linkGrabber');
+    Object.assign(state.slots.a,{allowed:true,linkedArm:true});
+    desktop.snapshot(state);
+    assert.equal($('armedState').textContent,'Partial');
+    assert.equal($('linkedCount').textContent,'1 / 2');
+    assert.match($('travelHint').textContent,/Tampermonkey/i);
+    assert.equal($('linkGrabber').hidden,false);
+    assert.equal($('linkGrabber').dataset.id,'b');
+    await click('linkGrabber');
+    assert.deepEqual(structuredClone(requests),[{type:'view',id:'a'},{type:'view',id:'b'}]);
+    Object.assign(state.slots.b,{grabber:true,allowed:true,linkedArm:false});
+    desktop.snapshot(state);
+    assert.notEqual($('armedState').textContent,'Armed');
+    Object.assign(state.slots.b,{linkedArm:true,grabberAt:Date.now()-120000});
+    desktop.snapshot(state);
+    assert.notEqual($('armedState').textContent,'Armed');
+    state.slots.b.grabberAt=Date.now();
+    desktop.snapshot(state);
+    assert.equal($('armedState').textContent,'Armed');
+    assert.equal($('linkGrabber').hidden,true);
+    assert.equal($('linkedCount').textContent,'2 / 2');
+    assert.equal($('nLive').textContent,'2');
+  });
+}

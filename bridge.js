@@ -48,7 +48,10 @@
   window.addEventListener('noki:grabber-ready',()=>{
     if(!managed || suspended || Date.now()-lastReady<500)return;
     lastReady=Date.now();
-    sendControl();
+    // The user can toggle linking after an idle, disarmed lease expired.
+    // Only the worker can renew it for the current search document.
+    if(lastControl?.lease<=lastReady)handshake();
+    else sendControl();
   });
   window.addEventListener('noki:grabber-state',event=>{
     if(!managed || typeof event.detail!=='string' || event.detail.length>512)return;
@@ -57,7 +60,8 @@
     if(result?.key!==grabKey || typeof result.allowed!=='boolean' || typeof result.armed!=='boolean')return;
     const {allowed,armed,auto,until,interval,limited}=result;
     const current=!!(lastControl?.armed && lastControl.lease>Date.now() && activeRoute && canonical()===activeRoute);
-    const state={type:'grabber',armSince:lastControl?.armSince||0,allowed,armed:armed && current,auto:auto===true,until:Number.isSafeInteger(until)?until:0,
+    const state={type:'grabber',quickToggle:result.quickToggle===true,
+      armSince:lastControl?.armSince||0,allowed,armed:armed && current,auto:auto===true,until:Number.isSafeInteger(until)?until:0,
       interval:Number.isFinite(interval)?interval:0,limited:limited===true};
     const reply=JSON.stringify(state);
     if(reply===lastReply)return;
