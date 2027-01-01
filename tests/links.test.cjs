@@ -155,6 +155,22 @@ test('a re-encoded Live URL keeps the full query despite different gzip bytes an
     q({ sort: {price:'asc'}, query: reordered })), true);
 });
 
+test('an omitted price bound can round-trip as null without changing any active filters', async () => {
+  const edited=await reprice(link(item),{min:'',max:'35',currency:'divine'});
+  const restored=unpack(edited);
+  const group=restored.filters.trade_filters;
+  delete group.disabled;
+  group.filters.price.min=null;
+  assert.equal(await equivalent(edited,link(restored)),true);
+  for(const changed of [{min:0},{max:25},{max:null},{option:'chaos'},{extra:null}]){
+    const copy=structuredClone(restored);
+    Object.assign(copy.filters.trade_filters.filters.price,changed);
+    assert.equal(await equivalent(edited,link(copy)),false);
+  }
+  group.disabled=true;
+  assert.equal(await equivalent(edited,link(restored)),false);
+});
+
 test('a different league, filter, sort, array order or metadata never inherits the saved search', async () => {
   const body = { query: structuredClone(item), sort: {price:'desc'}, extra: { flag: true } };
   body.query.stats.push({ type: 'not', filters: [] });

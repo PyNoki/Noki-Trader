@@ -15,7 +15,7 @@ const prefix = 'https://pathofexile2.com/trade/search/poe2/Example/';
 const hostUrl = /^https:\/\/pathofexile2\.com\/trade\/search\/poe2\/[^/?#]+\/?#noki-host-([0-9a-f]{32})$/;
 const start = 1900000000000;
 const settle = () => new Promise(resolve => setImmediate(resolve));
-const web = { URL, URLSearchParams, Blob, TextEncoder, TextDecoder, CompressionStream,
+const web = { URL, URLSearchParams, Blob, Response, TextEncoder, TextDecoder, CompressionStream,
   DecompressionStream, btoa, atob, structuredClone, crypto: { randomUUID } };
 
 function event() {
@@ -225,7 +225,7 @@ function browser({firefox = false, documentIds = true, grouping = true, packed =
     for (const name of ['links.js', 'session.js', 'live-control.js', 'bridge.js']) vm.runInContext(files(name), client, { filename: name });
     await settle();
     return {
-      send, back, note, cfgs, links,
+      send, back, note, cfgs, links, location:client.location,
       async grab(obj) {
         window.dispatchEvent(new CustomEvent('noki:grabber-state', {detail:JSON.stringify(obj)}));
         await settle();
@@ -1477,7 +1477,103 @@ const belt = {
   filters:{trade_filters:{filters:{price:{max:20,option:'exalted'}}}},
 };
 const share = (query=belt,level=9)=>prefix+gzipSync(JSON.stringify(query),{level}).toString('base64url');
+async function editedTablet(b) {
+  const dash=b.addTab(b.chrome.runtime.getURL('dashboard.html'),22,true);
+  const query={type:'Overseer Tablet',status:{option:'securable'},
+    stats:[{type:'and',filters:[{id:'pseudo.pseudo_number_of_uses_remaining',value:{min:10}}]}],
+    filters:{trade_filters:{filters:{price:{max:25,option:'divine'}}}}};
+  const url=share(query);
+  const {id}=await b.call(dash,{type:'save',url});
+  await b.call(dash,{type:'save',id,url,price:{min:'',max:'35',currency:'divine'}});
+  await b.call(dash,{type:'start',id});
+  const state=await b.state(dash), t=b.tabs.get(state.slots[id].tab);
+  const saved=state.presets[0];
+  assert.equal(saved.price.max,35);
+  assert.equal(saved.previousUrl,url);
+  assert.equal(t.url,saved.url);
+  query.filters.trade_filters.filters.price.max=35;
+  return {dash,id,t,saved,query};
+}
+
 for (const [name,opts] of [['Chrome',{}],['Firefox',{firefox:true,documentIds:false}]]) {
+  test(name+' keeps a 25 to 35 Divine edit through league navigation and a re-encoded result',async()=>{
+    const b=browser(opts), {dash,id,t,saved,query}=await editedTablet(b);
+    t.url=prefix.slice(0,-1);
+    b.chrome.tabs.onUpdated.emit(t.id,{url:t.url},t);
+    const loading=await b.state(dash);
+    assert.deepEqual(loading.errors,{});
+    assert.equal(loading.slots[id].status,'waiting');
+    query.filters.trade_filters.disabled=false;
+    query.filters.trade_filters.filters.price.min=null;
+    const result=share(query,1);
+    assert.notEqual(result,saved.url);
+    const button=liveButton();
+    // The isolated script already sees the result, but tabs.get is a step behind.
+    const view=await b.bridge({...t,url:result},button);
+    await b.state(dash);
+    assert.equal(button.clicks,0);
+    t.url=result;
+    b.chrome.tabs.onUpdated.emit(t.id,{url:t.url},t);
+    await b.advance(300);
+    await b.state(dash);
+    await b.advance(300);
+    assert.equal((await b.state(dash)).slots[id].status,'connecting');
+    await view.report({status:'live'});
+    const live=await b.state(dash);
+    assert.equal(live.slots[id].status,'live');
+    assert.equal(live.presets[0].url,saved.url);
+    assert.equal(button.clicks,1);
+  });
+
+  test(name+' rechecks the edited search if the URL changes just before activation',async()=>{
+    const b=browser(opts), {dash,id,t,query}=await editedTablet(b);
+    const button=liveButton(),view=await b.bridge(t,button);
+    t.url=view.location.href=share(query,1);
+    b.chrome.tabs.onUpdated.emit(t.id,{url:t.url},t);
+    await b.advance(270);
+    await b.state(dash);
+    await b.advance(270);
+    assert.equal((await b.state(dash)).slots[id].status,'connecting');
+    assert.equal(button.clicks,1);
+  });
+
+  test(name+' waits when a trade landing is reported after the connector handshake',async()=>{
+    const b=browser(opts), {dash,id,t}=await editedTablet(b);
+    const button=liveButton();
+    await b.bridge(t,button);
+    const get=b.chrome.tabs.get;
+    b.chrome.tabs.get=async n=>n===t.id?{...t,url:prefix.slice(0,-1)}:get(n);
+    await b.advance(260);
+    assert.equal((await b.state(dash)).slots[id].status,'waiting');
+    assert.equal(button.clicks,0);
+    b.chrome.tabs.get=get;
+    await b.advance(310);
+    await b.state(dash);
+    await b.advance(260);
+    assert.equal((await b.state(dash)).slots[id].status,'connecting');
+    assert.equal(button.clicks,1);
+  });
+
+  test(name+' never activates or closes a stale price, changed filters or expired landing',async()=>{
+    for(const scenario of ['old price','stats','league','expired','stop']){
+      const b=browser(opts),{dash,id,t,saved,query}=await editedTablet(b);
+      const landing=prefix.slice(0,-1);
+      if(scenario==='stats')query.stats[0].filters[0].value.min++;
+      t.url=scenario==='old price'?saved.previousUrl:scenario==='stats'?share(query):
+        scenario==='league'?landing.replace('/Example','/Other'):landing;
+      b.chrome.tabs.onUpdated.emit(t.id,{url:t.url},t);
+      const button=liveButton();
+      await b.bridge(t,button);
+      if(scenario==='stop')await b.call(dash,{type:'stopAll'});
+      await b.advance(20001);
+      const state=await b.state(dash);
+      assert(!state.slots[id],scenario);
+      if(scenario!=='stop')assert(state.errors[id],scenario);
+      await b.call(dash,{type:'stopAll'});
+      assert.equal(button.clicks,0);
+      assert.deepEqual(b.removed,[]);
+    }
+  });
   test(name+' opens existing saved filters in the real tab and ignores stale startup events', async()=>{
     const b=browser(opts);
     const dash=b.addTab(b.chrome.runtime.getURL('dashboard.html'),22,true);

@@ -21,12 +21,19 @@ const tabUrl = tab => tab?.pendingUrl || tab?.url;
 const owner = (s,tab) => Object.keys(s.slots).find(id => s.slots[id].tab === tab);
 const isLive = url => /\/live\/?(?:[?#]|$)|[?&]live=(?:true|1)(?:[&#]|$)/i.test(url || '');
 const same = (p,url) => p && p.liveUrl === route(url)?.liveUrl;
+function awaitingSearch(slot) {
+  return slot && !slot.frameKey && slot.status==='waiting' && slot.activateBy>Date.now();
+}
+// During startup the tab can briefly show Trade's landing page. Keep the
+// reservation until the existing deadline, but never control a landing page.
+function starting(p,slot,url) {
+  if(!p || !awaitingSearch(slot))return false;
+  if(!url || url==='about:blank')return !slot.document;
+  const page=TradeLinks.landing(url);
+  return !!page && !page.hash && (!page.league || page.league===route(p.liveUrl)?.league);
+}
 // Keep a rewritten URL only on this running tab. Never replace the saved
 // preset or trust a different search just because its league or title matches.
-function starting(slot,url) {
-  return !slot.frameKey && !slot.document && slot.status==='waiting' && slot.activateBy>Date.now() &&
-    (!url || url==='about:blank');
-}
 function directMatch(p,slot,url) {
   return !!p && (same(p,url) || (!!slot.resolvedLiveUrl && slot.resolvedLiveUrl===route(url)?.liveUrl));
 }
@@ -459,8 +466,9 @@ async function dashboard(s,c,sender) {
         continue;
       }
       const t = await readTab(slot.tab);
-      if (t && starting(slot,tabUrl(t))) continue;
-      if (!t || !await verifyDirect(E.find(s,id),slot,tabUrl(t))) {
+      const preset=E.find(s,id);
+      if (t && starting(preset,slot,tabUrl(t))) continue;
+      if (!t || !await verifyDirect(preset,slot,tabUrl(t))) {
         disarmPage(slot);
         E.forget(s,id);
         if(t)s.errors[id]='This tab left the saved search. Open the preset link to check its filters.';
@@ -510,14 +518,18 @@ async function content(s,c,sender,received=Date.now(),knownTab) {
   const child=sender.frameId>0;
   const id=child ? slotsFor(s,tab.id).find(id=>s.slots[id].frameKey===c.frameKey) : owner(s,tab.id);
   const slot=id && s.slots[id], preset=id && E.find(s,id);
-  if(!child && slot && c.type==='hello' && (starting(slot,tab.url) ||
-      (slot.activateBy>Date.now() && !slot.document && tab.pendingUrl && tab.pendingUrl!==tab.url)) &&
-      directMatch(preset,slot,sender.url))return {managed:false,retry:true};
+  // A content script may already see the rewritten result while tabs.get
+  // still sees the previous address. Retry the handshake, never the click.
+  const opening=!child && awaitingSearch(slot) && (c.type==='hello' || c.type==='controlReady');
+  if(opening && (starting(preset,slot,tab.url) || (tab.pendingUrl && tab.pendingUrl!==tab.url)) &&
+      route(sender.url))return {managed:false,retry:true};
   if(!official(tab.url))return;
   const managed = id && (child ? (hubMatch(s,tab) || (c.type==='hello' && await confirmHost(s,tab))) && same(preset,sender.url) &&
     (slot.frameId==null || slot.frameId===sender.frameId) : !slot.frameKey &&
     tabUrl(tab)===tab.url && (directMatch(preset,slot,tab.url) || await verifyDirect(preset,slot,tab.url)));
   const currentSender=managed && (child ? same(preset,sender.url) : directMatch(preset,slot,sender.url));
+  if(opening && managed && !currentSender && await TradeLinks.equivalent(preset.liveUrl,sender.url))
+    return {managed:false,retry:true};
   if(child && !managed)return;
   if(managed && (tab.frozen || tab.discarded)){suspended(s,tab.id);return;}
   if(!child && (c.frameKey!=null || (hubMatch(s,tab) && c.type!=='home')))return;
@@ -706,11 +718,12 @@ ext.tabs.onUpdated.addListener((tabId,change,tab)=>{
     if(!current)return; // onRemoved owns cleanup.
     const slot=s.slots[id], url=tabUrl(current);
     if(current.discarded || current.frozen){suspended(s,tabId);return;}
-    if(starting(slot,url))return;
+    const preset=E.find(s,id);
+    if(starting(preset,slot,url))return;
     // tabs.onUpdated can arrive out of order. A late about:blank, login or
     // loading event must not retire the current search or reset a live feed.
     // New documents are detected by their own hello and document key.
-    if(!await verifyDirect(E.find(s,id),slot,url)) {
+    if(!await verifyDirect(preset,slot,url)) {
       disarmPage(slot);
       E.forget(s,id);
       if(signIn(url)) {

@@ -72,11 +72,13 @@
   function seekButton() {
     clearTimeout(readyTimer);
     if (!managed || started || stopped || !activateBy || Date.now()>=activateBy || feed!=='waiting') return;
+    if (activeRoute!==canonical()) { sync(); return; }
     if (document.readyState!=='loading' && TradeSession.detect(document,location)!=='signedOut' &&
         ['start','stop'].includes(TradeControl.inspect(document))) {
       const deadline=activateBy, generation=revision;
       activateBy=0;
       call({type:'controlReady'}).then(reply=>{
+        if (reply?.retry) throw Error('Waiting for the Trade tab to finish loading.');
         if (reply?.waitUntil && managed && generation===revision) {
           // The worker validates the deadline and rate hold again before any click.
           activateBy=reply.waitUntil+5000;
@@ -194,9 +196,8 @@
     const current=++revision, page=address;
     call({type:'hello'}).then(cfg=>{
       if(current!==revision || suspended || location.href!==page)return;
-      // A freshly created tab can still report about:blank to the worker
-      // after the saved search document has already started.
-      if((child || cfg?.retry) && !cfg?.managed && !managed && attempts<4)throw Error('Waiting for search owner.');
+      // The worker can still see a blank tab or the interim league page.
+      if((cfg?.retry || (child && !managed)) && !cfg?.managed && attempts<4)throw Error('Waiting for search owner.');
       attempts=0;
       activeRoute=cfg?.managed?canonical():'';
       configure(activeRoute?cfg:{managed:false});

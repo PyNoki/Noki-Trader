@@ -47,6 +47,8 @@ For an experimental shared tab, stop all searches, open **Adjust limits** and se
 
 Starts are at least five seconds apart. Each managed page has up to 20 seconds to display one recognizable, enabled English **Activate Live Search** button. It receives at most one activation click. Green means authentication or an incoming listing confirmed the live feed. If a control is ambiguous or a page stays at **Check Trade**, inspect the page manually. The connector never clicks Travel, Whisper, trade confirmations or sign-in prompts. A separate optional userscript can handle travel if you opt in.
 
+After a price edit, Trader waits through a brief league page while the results load. If you see **Check search**, compare the price, currency and other filters on the Trade page with the saved preset. Trader leaves a different search alone. If needed, run the correct search on Trade, copy the results URL into the preset editor and save. Stop any manually started live search for that preset before switching it on in Trader.
+
 **Cancel queue** leaves running searches alone. **Stop all** removes pending starts and requests **Stop Live Search** on each managed page if available, then closes those managed pages. A page repurposed for another search or site is left open. Closing the dashboard or exiting the tray alone does not stop browser searches. Stop them first. If the browser restores old tabs after a reboot, check them before starting again.
 
 ## Optional travel controls

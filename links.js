@@ -158,7 +158,7 @@
 
   // The site may re-encode a search when switching Live on. Compare parsed
   // JSON without relying on gzip bytes or object key order. Array order,
-  // omitted keys, primitive types and all fields outside the query matter.
+  // primitive types and all fields outside the query matter.
   function sameJSON(a, b) {
     if (typeof a === 'number') return a === b && Number.isFinite(a) && Math.abs(a) <= Number.MAX_SAFE_INTEGER;
     if (a === b) return true;
@@ -166,6 +166,20 @@
     const keys = Object.keys(a);
     return keys.length === Object.keys(b).length &&
       keys.every(key => Object.hasOwn(b, key) && sameJSON(a[key], b[key]));
+  }
+
+  // Only normalize defaults on a freshly decoded, bounded price filter.
+  // A blank bound is omitted by reprice(). Keep zero, currency and all
+  // other fields intact, including a disabled group or a different cap.
+  function comparableBody(data) {
+    const {min,max}=getPrice(data.price);
+    if (min!==null || max!==null) {
+      const group=data.query.filters.trade_filters;
+      if (group.disabled===false) delete group.disabled;
+      if (data.price.min===null) delete data.price.min;
+      if (data.price.max===null) delete data.price.max;
+    }
+    return data.body===data.query ? {query:data.query} : data.body;
   }
 
   async function equivalent(firstURL, secondURL) {
@@ -180,10 +194,7 @@
         }
       }
       if (!a.data || !b.data) return !a.data && !b.data && a.token === b.token;
-      const body = data => data.body === data.query ? { query: data.query } : data.body;
-      getPrice(a.data.price);
-      getPrice(b.data.price);
-      return sameJSON(body(a.data), body(b.data));
+      return sameJSON(comparableBody(a.data), comparableBody(b.data));
     } catch { return false; }
   }
 
