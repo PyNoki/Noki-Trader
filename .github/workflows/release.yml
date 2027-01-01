@@ -51,6 +51,10 @@ jobs:
           }
           .\desktop\Build.ps1 -Test
 
+      - name: Test launcher setup and Firefox integration
+        shell: pwsh
+        run: .\desktop\Test-ConnectorInstall.ps1 -Executable .\dist\NokiTrader.exe
+
       - name: Verify embedded payload and write the SHA-256 checksum
         shell: pwsh
         run: |

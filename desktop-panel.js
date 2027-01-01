@@ -9,12 +9,70 @@
     firefox:{name:'Firefox',address:'about:debugging#/runtime/this-firefox'}
   };
   const current=/Firefox\//.test(navigator.userAgent)?'firefox':/Edg\//.test(navigator.userAgent)?'edge':'chrome';
+  const signedFirefox=()=>current==='firefox' && desktop.persistent===true;
   let selected=current, expanded=null, selection=0;
+  const validVersion=value=>typeof value==='string' && /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(value);
+  function newer(target,loaded){
+    if(!validVersion(target)||!validVersion(loaded))return false;
+    const a=target.split('.').map(Number),b=loaded.split('.').map(Number);
+    for(let i=0;i<3;i++)if(a[i]!==b[i])return a[i]>b[i];
+    return false;
+  }
+  let reportTimer=null,refreshTimer=null,refreshing=false;
+  async function refreshConnector(automatic){
+    if(refreshing)return;
+    if(active()){
+      if(!automatic)problem(Error('Use Stop all before refreshing the connector.'));
+      return;
+    }
+    // The worker rechecks active searches before it accepts the reload.
+    // Never loop on an unchanged version, or interrupt an open editor.
+    if(automatic){
+      if(!connected || current==='firefox' || !newer(app.version,desktop.version) ||
+         app.status==='updating' || document.querySelector('dialog[open]'))return;
+      try{
+        const key='noki:connector-refresh';
+        if(sessionStorage.getItem(key)===app.version)return;
+        sessionStorage.setItem(key,app.version);
+      }catch{return;} // Keep the manual button available without storage.
+    }
+    refreshing=true;
+    try{
+      await desktop.call({type:'reloadConnector'});
+      setTimeout(()=>location.reload(),1400);
+    }catch(err){
+      refreshing=false;
+      reportLink();
+      if(!automatic)problem(err);
+    }
+  }
+  // Send only a browser family, connector version and whether a search is
+  // active. The desktop host forgets the report when the dashboard goes away.
+  function reportLink(){
+    if(!connected || !app || !validVersion(desktop.version)){
+      clearTimeout(reportTimer);
+      clearTimeout(refreshTimer);
+      reportTimer=refreshTimer=null;
+      return;
+    }
+    if(reportTimer!==null)return;
+    reportTimer=setTimeout(()=>{reportTimer=null;reportLink();},10000);
+    const loaded=desktop.version;
+    const verb='link-'+current+'-'+loaded.replaceAll('.','_')+'-'+(active()?'busy':'idle')+(signedFirefox()?'-signed':'');
+    desktop.host(verb).then(async reply=>{
+      if(!reply.ok || !validVersion(reply.version) || !connected || desktop.version!==loaded)return;
+      if(reply.version!==app.version)await poll();
+      if(reply.version!==app.version || current==='firefox' || active() || refreshing ||
+         refreshTimer!==null || !newer(app.version,loaded))return;
+      refreshTimer=setTimeout(()=>{refreshTimer=null;refreshConnector(true);},1500);
+    }).catch(()=>{}); // A closed host or an older EXE should not interrupt the dashboard.
+  }
   // The extension and the Windows app answer independently. Brief worker
   // restarts should not insert setup steps above the watchlist.
   let helpTimer=null, helpDue=false, hostFailed=false;
   function showConnector(){
     const ready=connected && !!app;
+    reportLink();
     if(ready || hostFailed){
       clearTimeout(helpTimer);
       helpTimer=null;
@@ -30,6 +88,7 @@
     // A manual choice takes precedence over automatic first-run help.
     const known=ready || (!!app && desktop.wasLinked && !helpDue);
     const stale=known && (!desktop.version || app.version!==desktop.version);
+    const olderApp=stale && newer(desktop.version,app.version);
     const reconnect=helpDue && !connected && desktop.wasLinked;
     const guide=!stale && (expanded ?? (helpDue && !connected && !desktop.wasLinked));
     const needsAttention=stale || hostFailed || reconnect || (helpDue && connected);
@@ -38,9 +97,12 @@
     $('browserSetup').setAttribute('aria-expanded',String(guide));
     $('connection').hidden=!guide && !needsAttention;
     $('connectGuide').hidden=!guide;
-    $('reloadBridge').hidden=!stale;
-    label('connectionName',hostFailed?'Desktop app unavailable':stale?'Refresh your connector':reconnect?'Reconnect to Trade':known||guide?'Browser setup':'Checking connector');
+    $('reloadBridge').hidden=!stale || signedFirefox() || !!olderApp;
+    const updateTitle=olderApp?'Update Noki Trader':signedFirefox()?'Update your connector':'Refresh your connector';
+    label('connectionName',hostFailed?'Desktop app unavailable':stale?updateTitle:reconnect?'Reconnect to Trade':known||guide?'Browser setup':'Checking connector');
     label('connectionText',hostFailed?'Start NokiTrader.exe and refresh this browser page.':
+      olderApp?browsers[current].name+' loaded '+loaded+'. Use Stop all, then update Noki Trader v'+app.version+' in PoeNoki or the Windows app.':
+      stale && signedFirefox()?'Firefox loaded '+loaded+'. Noki Trader requires v'+app.version+'. Use Stop all, then update through Firefox Add-ons Manager or PoeNoki → Noki Trader → Browser. Reload the dashboard and Trade pages.':
       stale?browsers[current].name+' loaded '+loaded+'. Noki Trader requires v'+app.version+'. Use Stop all, then Refresh connector and reload your Trade pages. New searches are disabled until the versions match.':
       known?browsers[current].name+' loaded Noki Trader Connector '+loaded+'. Use the steps below to connect another browser.':
       connected?'Checking the desktop version before enabling searches.':
@@ -61,8 +123,8 @@
     $('setupAddress').title=$('setupAddress').value=browsers[key].address;
     $('firefoxGuide').hidden=$('firefoxNote').hidden=!firefox;
     $('unpackedGuide').hidden=firefox;
-    label('setupTitle',firefox?'2  Load the Firefox add-on':'2  Load the connector folder');
-    label('setupHint',firefox?'Click Firefox to open setup. If needed, paste the address above into Firefox.':
+    label('setupTitle',firefox?'2  Temporary Firefox setup':'2  Load the connector folder');
+    label('setupHint',firefox?'For a persistent Firefox install, check PoeNoki → Noki Trader → Browser for a signed add-on. For temporary setup, paste the address above into Firefox.':
       'Click '+browsers[key].name+' to copy the address. Paste it into a new tab and press Enter.');
     showPath();
   }
@@ -91,7 +153,7 @@
       const result=await desktop.host(key==='firefox'&&current!==key?'firefoxDashboard':key);
       if(seq!==selection)return;
       if(!result.ok)label('setupHint',result.error||hint);
-      else if(key==='firefox')label('setupHint','If This Firefox didn’t open, paste the setup address into Firefox.');
+      else if(key==='firefox')label('setupHint','For a persistent install, check PoeNoki → Noki Trader → Browser for a signed add-on. If This Firefox didn’t open, paste the address into Firefox.');
     }catch(err){if(seq===selection)label('setupHint',err.message+' '+hint);}
   }
   for(const [key,browser] of Object.entries(browsers)){
@@ -104,13 +166,7 @@
   $('openFolder').onclick=()=>desktop.host(selected==='firefox'?'firefoxFolder':'folder').catch(problem);
   $('extensionPage').onclick=()=>setup(selected,false);
   $('copyFolder').onclick=async()=>toast(await copy('connectorPath')?'Connector path copied.':'Press Ctrl+C to copy the selected path.');
-  $('reloadBridge').onclick=async()=>{
-    try{
-      if(active())throw Error('Use Stop all before refreshing the connector.');
-      await desktop.call({type:'reloadConnector'});
-      setTimeout(()=>location.reload(),1400);
-    }catch(err){problem(err);}
-  };
+  $('reloadBridge').onclick=()=>refreshConnector(false);
   $('extensionUpdates').hidden=true;
   $('windowsUpdates').hidden=false;
   $('startupDesktop').onchange=()=>request($('startupDesktop').checked?'startupOn':'startupOff').catch(problem);

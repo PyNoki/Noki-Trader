@@ -22,6 +22,8 @@ Check the browser with a separate test profile. The executable supports `--test-
 
 ## Publish
 
+The Windows runner checks the launcher's connector preparation and opt-in Firefox registration with `desktop/Test-ConnectorInstall.ps1`. The test checks native message framing and acceptance only while the host is running. After a successful desktop release, the **Firefox connector** workflow runs separately. Check the [signing setup and recovery instructions](docs/Firefox.md) and verify the signed XPI and update feed before announcing Firefox support for that version.
+
 1. Increase the three-part `version` in `manifest.json` and commit the project changes to `main`. This version also sets the Windows file version.
 2. On GitHub choose **Actions → Release Noki Trader → Run workflow** on main. Alternatively push an exact matching tag such as `v0.4.3`. Use one trigger per release.
 3. Verify the Windows job builds successfully, tests pass and the release contains `NokiTrader.exe` and `SHA256SUMS.txt`. Compare the uploaded executable's size and SHA-256 digest to the checksum and GitHub asset metadata.

@@ -5,7 +5,7 @@
   const firefox = typeof browser !== 'undefined' && browser.runtime.getURL('').startsWith('moz-extension:');
   const ext = firefox ? browser : chrome;
   const docNonce = firefox ? crypto.randomUUID() : null;
-  let port, ready=false, pending=false, failures=0;
+  let port, ready=false, pending=false, failures=0, persistent=false;
   const signal=value=>window.dispatchEvent(new CustomEvent('noki:answer',{detail:JSON.stringify(value)}));
   function retry(){
     ready=false;pending=false;port=null;
@@ -28,7 +28,7 @@
       });
       current.onMessage.addListener(data=>{
         if (current!==port) return;
-        if(data.type==='ready'){ready=true;failures=0;}
+        if(data.type==='ready'){ready=true;failures=0;persistent=data.persistent===true;}
         if(ready)signal(data);
       });
       current.postMessage({type:'hello',proof,docNonce});
@@ -46,7 +46,7 @@
     let msg;
     try{msg=JSON.parse(e.detail);}catch{return;}
     if(msg.type==='connect') {
-      if(ready)signal({type:'ready',version:ext.runtime.getManifest().version});
+      if(ready)signal({type:'ready',version:ext.runtime.getManifest().version,persistent});
       else connect();
       return;
     }

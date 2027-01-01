@@ -1,0 +1,116 @@
+name: Firefox connector
+
+on:
+  workflow_run:
+    workflows: ['Release Noki Trader']
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Firefox package operation
+        type: choice
+        required: true
+        options: [validate, sign, recover]
+        default: validate
+
+permissions:
+  contents: write
+
+concurrency:
+  group: noki-trader-firefox
+  cancel-in-progress: false
+
+jobs:
+  connector:
+    if: >-
+      github.repository == 'PyNoki/Noki-Trader' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      MODE: ${{ inputs.mode || (vars.FIREFOX_SIGNING_ENABLED == 'true' && 'sign' || 'validate') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare the Firefox submission from the desktop build
+        shell: pwsh
+        run: |
+          $version = (Get-Content -LiteralPath manifest.json -Raw | ConvertFrom-Json).version
+          if ($version -cnotmatch '^\d+\.\d+\.\d+$') { throw 'Invalid connector version.' }
+          "VERSION=$version" | Add-Content $env:GITHUB_ENV
+          .\desktop\Build.ps1
+          .\tools\New-FirefoxPackage.ps1 -Destination dist\firefox
+          $unsigned = (Get-Item -LiteralPath "dist\firefox\NokiTrader-Firefox-$version-submission.zip").FullName
+          try {
+            .\tools\Test-FirefoxPackage.ps1 -Source dist\firefox\source -Xpi $unsigned
+            throw 'Unsigned extension passed verification.'
+          } catch {
+            if ($_.Exception.Message -ne 'Missing source assets or Mozilla signature.') { throw }
+          }
+
+      - name: Validate a self-distributed extension
+        shell: pwsh
+        run: |
+          npm install --prefix "$env:RUNNER_TEMP\lint" --no-audit --no-fund --ignore-scripts --no-package-lock web-ext@10.10.0
+          if ($LASTEXITCODE) { throw 'Could not install web-ext.' }
+          & "$env:RUNNER_TEMP\lint\node_modules\.bin\web-ext.cmd" lint --source-dir dist\firefox\source --self-hosted --no-config-discovery --boring
+          if ($LASTEXITCODE) { throw 'Extension lint failed.' }
+
+      - name: Require a matching stable desktop release
+        if: env.MODE != 'validate'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED: ${{ vars.FIREFOX_SIGNING_ENABLED }}
+        run: |
+          if ($env:MODE -notin 'sign','recover' -or $env:APPROVED -cne 'true') { throw 'Enable Firefox signing in repository settings first.' }
+          $release = gh release view --repo $env:GITHUB_REPOSITORY --json tagName,isDraft,isPrerelease,assets | ConvertFrom-Json
+          $tag = "v$env:VERSION"
+          if ($LASTEXITCODE -or $release.tagName -cne $tag -or $release.isDraft -or $release.isPrerelease -or
+              $release.assets.name -cnotcontains 'NokiTrader.exe' -or (git rev-parse "$tag^{commit}") -cne $env:GITHUB_SHA) {
+            throw 'Run from main at the latest stable Noki Trader tag.'
+          }
+          if ($env:MODE -eq 'sign' -and $release.assets.name -ccontains 'NokiTrader-Firefox.xpi') { throw 'A Firefox package exists. Use recover.' }
+
+      - name: Request unlisted signing from Mozilla
+        if: env.MODE == 'sign'
+        shell: pwsh
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          if (!$env:WEB_EXT_API_KEY -or !$env:WEB_EXT_API_SECRET) { throw 'Configure both AMO signing secrets first.' }
+          & "$env:RUNNER_TEMP\lint\node_modules\.bin\web-ext.cmd" sign --source-dir dist\firefox\source --artifacts-dir dist\signed --channel unlisted --no-input --no-config-discovery --approval-timeout 900000
+          if ($LASTEXITCODE) { throw 'Signing did not complete. Check the submission in AMO before retrying.' }
+          $result = @(Get-ChildItem -LiteralPath dist\signed -Filter '*.xpi' -File)
+          if ($result.Count -ne 1) { throw 'Expected one signed XPI.' }
+          Copy-Item -LiteralPath $result[0].FullName -Destination dist\NokiTrader-Firefox.xpi
+
+      - name: Recover an existing Mozilla-signed asset without resubmitting
+        if: env.MODE == 'recover'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "v$env:VERSION" --repo $env:GITHUB_REPOSITORY --pattern NokiTrader-Firefox.xpi --dir dist
+
+      - name: Verify payload and install permanently in a clean Firefox profile
+        if: env.MODE != 'validate'
+        shell: pwsh
+        run: .\tools\Test-FirefoxPackage.ps1 -Source dist\firefox\source -Xpi dist\NokiTrader-Firefox.xpi
+
+      - name: Publish verified XPI and update feed
+        if: env.MODE != 'validate'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:MODE -eq 'sign') {
+            gh release upload "v$env:VERSION" dist\NokiTrader-Firefox.xpi --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE) { throw 'Could not upload the signed asset.' }
+          }
+          .\tools\Publish-FirefoxFeed.ps1 -Version $env:VERSION -Xpi dist\NokiTrader-Firefox.xpi

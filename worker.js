@@ -762,13 +762,24 @@ ext.runtime.onConnect?.addListener(port=>{
     if(ended)return;
     if (msg?.type==='hello') {
       try {
-        const r=await fetch(ext.runtime.getURL('noki-install.json'),{cache:'no-store'});
-        const local=await r.json();
         const key=documentKey(sender,msg);
-        if(!key || ended || !/^[a-f0-9]{64}$/.test(local.proof) || msg.proof!==local.proof) throw Error();
+        if(!key || ended || typeof msg.proof!=='string' || !/^[a-f0-9]{64}$/.test(msg.proof)) throw Error();
+        const manifest=ext.runtime.getManifest();
+        const persistent=firefox && manifest.permissions.includes('nativeMessaging');
+        if(persistent) {
+          // Signed packages are immutable. The Firefox host compares against
+          // this run's local file without returning the file or accepting commands.
+          const answer=await ext.runtime.sendNativeMessage('com.pynoki.noki_trader',{proof:msg.proof});
+          if(answer?.verified!==true)throw Error();
+        } else {
+          const r=await fetch(ext.runtime.getURL('noki-install.json'),{cache:'no-store'});
+          const local=await r.json();
+          if(msg.proof!==local.proof)throw Error();
+        }
+        if(ended)throw Error();
         desktopPorts.set(tabId,port);
         desktopDocuments.set(port,key);
-        port.postMessage({type:'ready',version:ext.runtime.getManifest().version});
+        port.postMessage({type:'ready',version:manifest.version,persistent});
       } catch {port.disconnect();}
       return;
     }

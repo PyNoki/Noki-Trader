@@ -1,6 +1,7 @@
 # Keep local backups, release artifacts and personal files out of Git.
 *.zip
 *.crx
+*.xpi
 *.pem
 Trade-Presets-*.json
 SHA256SUMS.txt

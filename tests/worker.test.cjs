@@ -688,6 +688,39 @@ test('Firefox without group APIs still opens ordinary managed tabs in the dashbo
   assert.deepEqual(b.removed,[t.id]);
 });
 
+test('packaged Firefox authenticates only through its native host and fails closed', async () => {
+  const b=browser({firefox:true});
+  const runtime=b.chrome.runtime;
+  const manifest=runtime.getManifest();
+  runtime.getManifest=()=>({...manifest,permissions:[...manifest.permissions,'nativeMessaging']});
+  const tab=b.addTab('http://127.0.0.1:47853/',22,true);
+  let calls=0,allow=false;
+  runtime.sendNativeMessage=async(name,payload)=>{
+    assert.equal(name,'com.pynoki.noki_trader');
+    assert.equal(JSON.stringify(payload),JSON.stringify({proof:'a'.repeat(64)}));
+    calls++;
+    return {verified:allow};
+  };
+  async function hello(proof) {
+    const port={name:'noki-local',sender:{tab,documentId:'doc',url:tab.url,frameId:0,id:ext},
+      onMessage:event(),onDisconnect:event(),postMessage(msg){this.answer=msg;},
+      disconnect(){this.closed=true;this.onDisconnect.emit();}};
+    runtime.onConnect.emit(port);
+    await Promise.all(port.onMessage.emit({type:'hello',proof}));
+    return port;
+  }
+  assert.ok((await hello('bad')).closed);
+  assert.equal(calls,0);
+  assert.ok((await hello('a'.repeat(64))).closed);
+  allow=true;
+  const granted=await hello('a'.repeat(64));
+  assert.equal(granted.answer.type,'ready');
+  assert.equal(granted.answer.persistent,true);
+  assert.equal(calls,2);
+  runtime.sendNativeMessage=async()=>{throw Error('Host not registered');};
+  assert.ok((await hello('a'.repeat(64))).closed);
+});
+
 test('Firefox localhost connector authenticates with the proof, binds dock to its document and handles disconnects', async () => {
   const b = browser({firefox:true,documentIds:false});
   const tab = b.addTab('http://127.0.0.1:47853/',22,true);

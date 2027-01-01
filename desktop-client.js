@@ -8,9 +8,9 @@
     let message;
     try{message=JSON.parse(e.detail);}catch{return;}
     if(message.type==='ready'){
-      if(!ready){ready=true;change(true,message.version);}
+      if(!ready){ready=true;globalThis.NokiDesktop.persistent=message.persistent===true;change(true,message.version);}
     } else if(message.type==='disconnected'){
-      if(ready){ready=false;change(false);}
+      if(ready){ready=false;globalThis.NokiDesktop.persistent=false;change(false);}
       for(const r of requests.values())r.reject(Error('Connector disconnected. Refresh the dashboard.'));
       requests.clear();
     } else if(message.type==='snapshot'&&ready)snapshot(message.state);

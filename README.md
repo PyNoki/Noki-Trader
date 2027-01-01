@@ -6,13 +6,21 @@ A local Windows dashboard for managing Path of Exile 2 Trade searches in Chrome,
 
 **Updating from 0.3.0 or 0.3.1** — the old version can show “Noki Trader could not start” with “Object reference not set” while it exits. If this appears immediately after confirming an update, click **OK** so the updater can continue. If the updater already timed out, close the old app and replace `NokiTrader.exe` with the [latest download](https://github.com/PyNoki/Noki-Trader/releases/latest/download/NokiTrader.exe). Leave the browser connector installed to preserve your presets.
 
+## Connect through PoeNoki
+
+[PoeNoki](https://github.com/PyNoki/PoeNoki/releases/latest) 1.1.0 and newer can manage your portable copy and browser connector. Select **Noki Trader → Locate EXE** if you already have Trader, then open **Browser**. Keep using the browser profile where you sign in to Trade.
+
+- **Chrome and Edge** need **Load unpacked** once per profile. Keep the connector folder in place. When you update Trader through PoeNoki it prepares the new files in that folder. Launch Trader and open the dashboard. It asks an older connector to reload automatically when searches are idle. Reload existing Trade pages after the upgrade.
+- **Firefox** needs a [signed add-on](docs/Firefox.md) for a permanent install. Use **Browser → Firefox** in PoeNoki when a matching signed release is available. Confirm the installation in Firefox and leave add-on updates enabled. The temporary option still disappears on restart.
+- **Check connection** reports the version last seen by an open dashboard in each browser. A closed or sleeping dashboard may appear offline. Reopen it before attempting setup again. Reports expire after 45 seconds. They contain only the browser family, version, installation type and busy state.
+
 ## First launch
 
 1. Save `NokiTrader.exe` in a writable folder on your Windows PC. Keep its filename for in-place updates. The executable is unsigned. Download it from this repository and compare its SHA-256 hash with the release checksum.
 2. Run the EXE. A small status window appears on the taskbar and adds a tray icon. When the app is ready, it opens [the local dashboard](http://127.0.0.1:47853/) in your default browser. If you normally trade in another profile, open that address there. You can paste links, save presets and edit prices immediately.
 3. Choose the browser you use for Trade in **Connect PoE 2 Trade**. You can reopen this guide later with **Browser setup**. The browser buttons copy the setup address. If the browser is installed in a custom location, open it manually.
    - **Chrome** or **Edge** — paste the copied address into a new tab and press Enter. Turn on **Developer mode** and click **Load unpacked**. Select the folder shown by the dashboard, `%LOCALAPPDATA%\NokiTrader\Connector`.
-   - **Firefox** — the button opens **This Firefox**. If needed, paste `about:debugging#/runtime/this-firefox` into a new tab. Click **Load Temporary Add-on…** and select `%LOCALAPPDATA%\NokiTrader\Firefox\manifest.json`. Firefox [removes temporary add-ons on restart](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/). Export your presets before closing Firefox and load the file again after restarting.
+   - **Firefox** — follow the [permanent installation guide](docs/Firefox.md) for a signed build. For a temporary session, open **This Firefox** via `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on…** and select `%LOCALAPPDATA%\NokiTrader\Firefox\manifest.json`. Firefox [removes temporary add-ons on restart](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/). Export your presets before closing Firefox or switching installations.
    - **Copy path** copies the folder for Chrome and Edge or the full file path for Firefox. **Open folder** opens the corresponding directory in Explorer.
 4. Click **Refresh** on the dashboard and reload any open Trade pages in that browser. Use **Open Trade** to check your session. If prompted, sign in on the [official site](https://pathofexile2.com/trade/search/poe2) and press **Resume** back in the dashboard. The app never requests your password, session cookie or API key.
 
@@ -75,7 +83,7 @@ The status window shows download progress, verification and installation. The up
 
 If an older update stopped with a socket error, exit any remaining Noki Trader copies and replace `NokiTrader.exe` with the [latest download](https://github.com/PyNoki/Noki-Trader/releases/latest/download/NokiTrader.exe). Keep the same browser profile and connector. If another application is using port 47853, close that application before reopening Noki Trader.
 
-Stop searches before updating. If a newer browser connector is included, use **Refresh connector** or the browser's extension reload button and refresh Trade pages. Keep the connector installed at the same path. Presets are saved locally per browser profile. Restore merges missing searches without starting them and applies filter preferences only to an empty watchlist.
+Stop searches before updating. If Chrome or Edge still shows the old version after opening the dashboard, choose **Refresh connector** or the extension reload button and refresh Trade pages. Keep the connector installed at the same path. Firefox handles signed updates through its Add-ons Manager. Presets are saved locally per browser profile. Restore merges missing searches without starting them and applies filter preferences only to an empty watchlist.
 
 The EXE binds only to `127.0.0.1:47853`. It serves the dashboard and updater status. Searches saved before the connector is available use browser-local storage and are merged on connection. The connector keeps presets and settings in extension-local storage. It uses session storage for managed tabs, queue and counters. The GitHub version check sends no watchlist data. No telemetry service is included.
 

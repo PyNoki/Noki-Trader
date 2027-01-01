@@ -158,6 +158,7 @@ using System.Reflection;
         '/target:winexe', '/main:TradeDashboard.Program',
         "/win32icon:$iconPath", "/resource:$zipPath,payload.zip",
         $assemblyInfo, (Join-Path $PSScriptRoot 'Program.cs'),
+        (Join-Path $PSScriptRoot 'FirefoxHost.cs'),
         (Join-Path $PSScriptRoot 'Loopback.cs'), (Join-Path $PSScriptRoot 'Releases.cs'),
         (Join-Path $PSScriptRoot 'BrowserSetup.cs'), (Join-Path $PSScriptRoot 'TraderPanel.cs')
     )
@@ -168,7 +169,7 @@ using System.Reflection;
     }
 
     if ($Test) {
-        foreach ($suite in 'Release', 'Loopback', 'BrowserSetup') {
+        foreach ($suite in 'Release', 'Loopback', 'BrowserSetup', 'FirefoxHost') {
             $source = Join-Path $PSScriptRoot ($suite + 'Tests.cs')
             if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { continue }
             $implementation = if ($suite -eq 'Release') { 'Releases.cs' } else { $suite + '.cs' }
@@ -189,7 +190,7 @@ using System.Reflection;
     Write-Host "Built Noki Trader $version at $OutputPath"
 } finally {
     # Only the named compiler inputs and outputs in this run's private staging folder.
-    foreach ($file in 'payload.zip', 'NokiTrader.ico', 'Version.cs', 'NokiTrader.exe', 'ReleaseTests.exe', 'LoopbackTests.exe', 'BrowserSetupTests.exe', 'UpdateTests.exe') {
+    foreach ($file in 'payload.zip', 'NokiTrader.ico', 'Version.cs', 'NokiTrader.exe', 'ReleaseTests.exe', 'LoopbackTests.exe', 'BrowserSetupTests.exe', 'FirefoxHostTests.exe', 'UpdateTests.exe') {
         [IO.File]::Delete((Join-Path $work $file))
     }
     [IO.Directory]::Delete($work)

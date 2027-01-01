@@ -79,7 +79,10 @@ async function panel(current, { connected = false, denied = false, state = {}, d
     render() {}, toast() {}, problem(error) { errors.push(error.message); },
   });
   await settle();
-  assert.deepEqual(commands, daily === 'off' && state.startupConfigured === false ? ['state', 'startupOff', 'state'] : ['state'], 'setup must not launch a browser on page load');
+  const expected = ['state'];
+  if(connected)expected.push('link-'+current+'-'+app.version.replaceAll('.','_')+'-'+(active?'busy':'idle'));
+  if(daily==='off' && state.startupConfigured===false)expected.push('startupOff','state');
+  assert.deepEqual(commands, expected, 'setup must not launch a browser on page load');
   assert.deepEqual(copies, [], 'setup must not write to the clipboard on page load');
   commands.length = 0;
   async function click(id) {
@@ -209,9 +212,10 @@ test('the dashboard rejects an update while a search is queued', async () => {
 
 // Load the real dashboard and connector panel together so both button states
 // and the outgoing command guard are exercised, including connection races.
-async function dashboard(browser, { installed='0.4.5', loaded='0.4.4', preview, hostReady }={}) {
+async function dashboard(browser, { installed='0.4.5', loaded='0.4.4', preview, hostReady, persistent=false, storage=new Map() }={}) {
   const time=clock();
   const elements=new Map(), requests=[], listeners={};
+  const reports=[],reloads=[];
   const $=id=>{
     if(!elements.has(id))elements.set(id,{
       id, dataset:{}, value:'', classList:{toggle(){}}, addEventListener(){}, contains(){return false;},
@@ -240,8 +244,15 @@ async function dashboard(browser, { installed='0.4.5', loaded='0.4.4', preview, 
   const click=(id,isTrusted=true)=>listeners.click({target:$(id),isTrusted});
   const host={version:installed,status:'idle',startupConfigured:true};
   const desktop={
+    persistent,
     start(status,snapshot){this.status=status;this.snapshot=snapshot;},
-    async host(verb){assert.equal(verb,'state');if(hostReady)await hostReady();return {...host};},
+    async host(verb){
+      if(verb.startsWith('link-')){
+        reports.push(verb);
+        return {ok:true,version:host.version};
+      }
+      assert.equal(verb,'state');if(hostReady)await hostReady();return {...host};
+    },
     async call(cmd){
       if(cmd.type==='get')return {state};
       requests.push(cmd);
@@ -252,6 +263,8 @@ async function dashboard(browser, { installed='0.4.5', loaded='0.4.4', preview, 
     navigator:{userAgent:agents[browser]},setTimeout:time.setTimeout,clearTimeout:time.clearTimeout,setInterval(){},
     document:{getElementById:$,querySelectorAll:()=>[],querySelector:()=>null,
       addEventListener(name,callback){listeners[name]=callback;}},
+    location:{reload(){reloads.push('reload');}},
+    sessionStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value)},
     localStorage:{getItem:key=>key==='preview'?JSON.stringify(preview):null,removeItem(){}}
   });
   const load=file=>vm.runInContext(readFileSync(join(__dirname,'..',file),'utf8'),context,{filename:file});
@@ -263,8 +276,83 @@ async function dashboard(browser, { installed='0.4.5', loaded='0.4.4', preview, 
   load('desktop-panel.js');
   if(loaded)await desktop.status(true,loaded);
   await settle();
-  return {$,desktop,host,requests,state,click,call:context.call,advance:time.advance};
+  return {$,desktop,host,requests,reports,reloads,state,click,call:context.call,advance:time.advance};
 }
+
+test('dashboard reports minimal connector status only while connected',async()=>{
+  const {desktop,reports,state,advance}=await dashboard('edge',{loaded:null,installed:'0.5.0'});
+  await advance(20000);
+  assert.deepEqual(reports,[]);
+  await desktop.status(true,'0.5.0');
+  assert.deepEqual(reports,['link-edge-0_5_0-idle']);
+  state.queue.push('a');
+  await advance(10000);
+  assert.equal(reports.at(-1),'link-edge-0_5_0-busy');
+  state.queue=[];
+  state.slots.a=liveSlot();
+  await advance(10000);
+  assert.equal(reports.at(-1),'link-edge-0_5_0-busy');
+  await desktop.status(false);
+  await advance(45000);
+  assert.equal(reports.length,3);
+  await desktop.status(true,'malformed');
+  await advance(10000);
+  assert.equal(reports.length,3);
+});
+
+for(const browser of ['chrome','edge']){
+  test(browser+' refreshes an older idle connector once across a dashboard reload',async()=>{
+    const opts={installed:'0.10.0',loaded:'0.9.0',storage:new Map()};
+    const {requests,advance,reloads}=await dashboard(browser,opts);
+    await advance(1499);
+    assert.deepEqual(requests,[]);
+    await advance(1);
+    assert.deepEqual(requests.map(r=>r.type),['reloadConnector']);
+    await advance(1400);
+    assert.deepEqual(reloads,['reload']);
+    const retry=await dashboard(browser,opts);
+    await retry.advance(30000);
+    assert.deepEqual(retry.requests,[]);
+    assert.deepEqual(retry.reloads,[]);
+    await retry.$('reloadBridge').onclick();
+    assert.deepEqual(retry.requests.map(r=>r.type),['reloadConnector']);
+  });
+}
+
+test('auto refresh waits for idle searches, honors worker veto and never downgrades',async()=>{
+  const {desktop,state,requests,advance,reloads}=await dashboard('chrome');
+  state.queue=['a'];
+  await advance(12000);
+  assert.deepEqual(requests,[]);
+  state.queue=[];
+  state.slots.a=liveSlot();
+  await advance(10000);
+  assert.deepEqual(requests,[]);
+  state.slots={};
+  const calls=[];
+  desktop.call=async cmd=>{calls.push(cmd.type);throw Error('Search started in another tab.');};
+  await advance(30000);
+  assert.deepEqual(calls,['reloadConnector']);
+  assert.deepEqual(reloads,[]);
+  const newer=await dashboard('edge',{loaded:'1.0.0'});
+  await newer.advance(30000);
+  assert.deepEqual(newer.requests,[]);
+  assert.equal(newer.$('reloadBridge').hidden,true);
+  assert.equal(newer.$('connectionName').textContent,'Update Noki Trader');
+});
+
+test('Firefox distinguishes signed installs and never automatically reloads a temporary or signed extension',async()=>{
+  for(const persistent of [false,true]){
+    const {$,reports,advance,requests,reloads}=await dashboard('firefox',{persistent});
+    await advance(25000);
+    assert.equal(reports.length,3);
+    assert.ok(reports.every(r=>r==='link-firefox-0_4_4-idle'+(persistent?'-signed':'')));
+    assert.deepEqual(requests,[]);
+    assert.deepEqual(reloads,[]);
+    assert.equal($('reloadBridge').hidden,persistent);
+    if(persistent)assert.match($('connectionText').textContent,/Firefox Add-ons Manager.*PoeNoki.*Browser/);
+  }
+});
 
 test('missing connector opens first-time setup after a grace period and respects dismissal',async()=>{
   const {$,advance,desktop}=await dashboard('chrome',{loaded:null});
