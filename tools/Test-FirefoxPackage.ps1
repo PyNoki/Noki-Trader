@@ -46,6 +46,62 @@ try {
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
     throw 'Permanent installation tests require a GitHub-hosted runner.'
 }
+
+function Test-DashboardConnection([string]$SessionUrl, [string]$Version) {
+    # This is a clean hosted runner. Use the real extension and native host, but
+    # run the dashboard in test mode so it won't launch a second default browser.
+    $exe = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..\dist\NokiTrader.exe')).FullName
+    $root = Join-Path $env:LOCALAPPDATA 'NokiTrader'
+    $registration = 'HKCU:\Software\Mozilla\NativeMessagingHosts\com.pynoki.noki_trader'
+    if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $registration)) {
+        throw 'Expected a clean Windows account for the browser test.'
+    }
+    $base = 'http://127.0.0.1:47853'
+    $headers = @{Origin=$base; 'X-Noki-Trader'='1'}
+    $enable = Start-Process -FilePath $exe -ArgumentList '--enable-firefox' -WindowStyle Hidden -Wait -PassThru
+    if ($enable.ExitCode) { throw 'Failed to register the Firefox host.' }
+    $trader = $null
+    try {
+        $trader = Start-Process -FilePath $exe -ArgumentList '--test-host' -WindowStyle Hidden -PassThru
+        $state = $null
+        for ($attempt = 0; $attempt -lt 60 -and !$trader.HasExited; ++$attempt) {
+            try {
+                $state = Invoke-RestMethod "$base/api/state" -NoProxy -Method Post -Headers $headers -TimeoutSec 2
+                break
+            } catch { Start-Sleep -Milliseconds 200 }
+        }
+        if (!$state -or !$state.folder.EndsWith("\NokiTrader-Test-$($trader.Id)\Connector") -or $state.version -cne $Version) {
+            throw 'Expected the matching Trader test host.'
+        }
+        # The test host writes to a temporary root. Mirror its current session
+        # file in the normal native host location on this disposable runner.
+        $folder = New-Item -ItemType Directory -Path (Join-Path $root 'Connector')
+        Copy-Item -LiteralPath (Join-Path $state.folder 'noki-install.json') -Destination $folder.FullName
+        $navigation = @{url="$base/"} | ConvertTo-Json
+        $null = Invoke-RestMethod "$SessionUrl/url" -Method Post -Body $navigation -NoProxy -ContentType application/json -TimeoutSec 30
+        for ($attempt = 0; $attempt -lt 40; ++$attempt) {
+            $report = Invoke-RestMethod "$base/api/connectors" -NoProxy -Method Post -Headers $headers -TimeoutSec 3
+            if ($report.links.Count -eq 1) {
+                $link = $report.links[0]
+                if ($link.browser -cne 'firefox' -or !$link.persistent -or $link.version -cne $Version -or $link.busy) {
+                    throw 'Unexpected connector reported after Firefox restart.'
+                }
+                Write-Host "Firefox connected through the native host. The launcher API reported persistent Firefox v$Version."
+                return
+            }
+            Start-Sleep -Milliseconds 500
+        }
+        throw 'No signed Firefox dashboard connection after restart.'
+    } finally {
+        if ($trader -and !$trader.HasExited) {
+            try { $null = Invoke-RestMethod "$base/api/exit-test" -NoProxy -Method Post -Headers $headers -TimeoutSec 3 } catch {}
+            if (!$trader.WaitForExit(5000)) { $trader.Kill() }
+        }
+        $disable = Start-Process -FilePath $exe -ArgumentList '--disable-firefox' -WindowStyle Hidden -Wait -PassThru
+        if ($disable.ExitCode -or (Test-Path -LiteralPath $registration)) { throw 'Failed to remove the test Firefox host.' }
+    }
+}
+
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
 $marionette = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
 $listener.Start()
@@ -85,6 +141,7 @@ try {
         throw 'Firefox did not retain the active signed connector across restart.'
     }
     Write-Host 'Firefox retained the active signed connector after restart.'
+    Test-DashboardConnection "$endpoint/session/$session" $manifest.version
 } finally {
     try {
         if ($session) { $null = Invoke-RestMethod "$endpoint/session/$session" -NoProxy -Method Delete -TimeoutSec 30 }
