@@ -35,7 +35,8 @@ try {
         try { $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash } finally { $stream.Dispose() }
         if ($hash -cne (Get-FileHash -LiteralPath $expected.FullName).Hash) { throw "XPI file mismatch for $name." }
     }
-    if ($files.Count -ne 0 -or (!$seen.Contains('META-INF/mozilla.rsa') -and !$seen.Contains('META-INF/cose.sig'))) {
+    if ($files.Count -ne 0) { throw "Missing XPI files: $($files -join ', ')." }
+    if (!$seen.Contains('META-INF/mozilla.rsa') -and !$seen.Contains('META-INF/cose.sig')) {
         throw 'Missing source assets or Mozilla signature.'
     }
 } finally { $zip.Dispose() }
@@ -46,10 +47,16 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     throw 'Permanent installation tests require a GitHub-hosted runner.'
 }
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+$marionette = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
 $listener.Start()
-try { $port = $listener.LocalEndpoint.Port } finally { $listener.Stop() }
+try {
+    $marionette.Start()
+    $port = $listener.LocalEndpoint.Port
+    $browserPort = $marionette.LocalEndpoint.Port
+} finally { $listener.Stop(); $marionette.Stop() }
 $endpoint = "http://127.0.0.1:$port"
-$driver = Start-Process -FilePath (Join-Path $env:GECKOWEBDRIVER 'geckodriver.exe') -WindowStyle Hidden -PassThru -ArgumentList '--host','127.0.0.1','--port',$port
+$profilePath = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ("test-firefox-" + [guid]::NewGuid().ToString('N')))).FullName
+$driver = Start-Process -FilePath (Join-Path $env:GECKOWEBDRIVER 'geckodriver.exe') -WindowStyle Hidden -PassThru -ArgumentList '--host','127.0.0.1','--port',$port,'--marionette-port',$browserPort
 $session = $null
 try {
     for ($attempt=0; $attempt -lt 50; ++$attempt) {
@@ -60,13 +67,24 @@ try {
     }
     $options = @{ capabilities = @{ alwaysMatch = @{
         browserName = 'firefox'
-        'moz:firefoxOptions' = @{ args = @('-headless'); prefs = @{ 'xpinstall.signatures.required' = $true } }
+        'moz:firefoxOptions' = @{ args = @('-headless','-profile',$profilePath); prefs = @{ 'xpinstall.signatures.required' = $true } }
     } } } | ConvertTo-Json -Depth 10
     $session = (Invoke-RestMethod "$endpoint/session" -NoProxy -Method Post -Body $options -ContentType application/json -TimeoutSec 90).value.sessionId
     $request = @{ addon = [Convert]::ToBase64String([IO.File]::ReadAllBytes($package.FullName)); temporary = $false } | ConvertTo-Json
     $result = Invoke-RestMethod "$endpoint/session/$session/moz/addon/install" -NoProxy -Method Post -Body $request -ContentType application/json -TimeoutSec 90
     if ($result.value -cne $gecko.id) { throw 'Firefox rejected the signed connector or installed an unexpected ID.' }
     Write-Host "Firefox accepted the permanent connector v$($manifest.version)."
+
+    # Reopen the same disposable profile without sending the package a second time.
+    $null = Invoke-RestMethod "$endpoint/session/$session" -NoProxy -Method Delete -TimeoutSec 30
+    $session = $null
+    $session = (Invoke-RestMethod "$endpoint/session" -NoProxy -Method Post -Body $options -ContentType application/json -TimeoutSec 90).value.sessionId
+    $state = Get-Content -LiteralPath (Join-Path $profilePath 'extensions.json') -Raw | ConvertFrom-Json -AsHashtable
+    $installed = @($state.addons | Where-Object id -CEQ $gecko.id)
+    if ($installed.Count -ne 1 -or !$installed[0].active -or $installed[0].version -cne $manifest.version -or $installed[0].signedState -lt 2) {
+        throw 'Firefox did not retain the active signed connector across restart.'
+    }
+    Write-Host 'Firefox retained the active signed connector after restart.'
 } finally {
     try {
         if ($session) { $null = Invoke-RestMethod "$endpoint/session/$session" -NoProxy -Method Delete -TimeoutSec 30 }

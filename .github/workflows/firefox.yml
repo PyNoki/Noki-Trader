@@ -10,7 +10,7 @@ on:
         description: Firefox package operation
         type: choice
         required: true
-        options: [validate, sign, recover]
+        options: [validate, sign, retrieve, recover]
         default: validate
 
 permissions:
@@ -58,6 +58,9 @@ jobs:
         run: |
           npm install --prefix "$env:RUNNER_TEMP\lint" --no-audit --no-fund --ignore-scripts --no-package-lock web-ext@10.10.0
           if ($LASTEXITCODE) { throw 'Could not install web-ext.' }
+          $env:FIREFOX_CLIENT_PREFIX = "$env:RUNNER_TEMP\lint"
+          node --test tests/firefox-retrieval.test.cjs
+          if ($LASTEXITCODE) { throw 'Firefox retrieval tests failed.' }
           & "$env:RUNNER_TEMP\lint\node_modules\.bin\web-ext.cmd" lint --source-dir dist\firefox\source --self-hosted --no-config-discovery --boring
           if ($LASTEXITCODE) { throw 'Extension lint failed.' }
 
@@ -68,14 +71,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           APPROVED: ${{ vars.FIREFOX_SIGNING_ENABLED }}
         run: |
-          if ($env:MODE -notin 'sign','recover' -or $env:APPROVED -cne 'true') { throw 'Enable Firefox signing in repository settings first.' }
+          if ($env:MODE -notin 'sign','retrieve','recover' -or $env:APPROVED -cne 'true') { throw 'Enable Firefox signing in repository settings first.' }
           $release = gh release view --repo $env:GITHUB_REPOSITORY --json tagName,isDraft,isPrerelease,assets | ConvertFrom-Json
           $tag = "v$env:VERSION"
           if ($LASTEXITCODE -or $release.tagName -cne $tag -or $release.isDraft -or $release.isPrerelease -or
-              $release.assets.name -cnotcontains 'NokiTrader.exe' -or (git rev-parse "$tag^{commit}") -cne $env:GITHUB_SHA) {
+              $release.assets.name -cnotcontains 'NokiTrader.exe') {
             throw 'Run from main at the latest stable Noki Trader tag.'
           }
-          if ($env:MODE -eq 'sign' -and $release.assets.name -ccontains 'NokiTrader-Firefox.xpi') { throw 'A Firefox package exists. Use recover.' }
+          $commit = git rev-parse --verify "$tag^{commit}"
+          if ($LASTEXITCODE -or !$commit) { throw 'Missing desktop tag.' }
+          if ($commit -cne $env:GITHUB_SHA) {
+            if ($env:MODE -eq 'sign') { throw 'Submit only from the exact desktop release commit.' }
+            git merge-base --is-ancestor $commit $env:GITHUB_SHA
+            if ($LASTEXITCODE) { throw 'Latest stable tag is not an ancestor of main.' }
+            # Recovery may fix the workflow or its tests. All build inputs must still match.
+            git diff --quiet $commit $env:GITHUB_SHA -- . ':(exclude).github/workflows/firefox.yml' ':(exclude)docs/Firefox.md' ':(exclude)tools/Get-SignedFirefox.mjs' ':(exclude)tools/Test-FirefoxPackage.ps1' ':(exclude)tools/Publish-FirefoxFeed.ps1' ':(exclude)tests/firefox-retrieval.test.cjs'
+            if ($LASTEXITCODE) { throw 'Desktop or connector inputs have changed since this release.' }
+          }
+          if ($env:MODE -ne 'recover' -and $release.assets.name -ccontains 'NokiTrader-Firefox.xpi') { throw 'A Firefox package exists. Use recover.' }
 
       - name: Request unlisted signing from Mozilla
         if: env.MODE == 'sign'
@@ -85,11 +98,22 @@ jobs:
           WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
         run: |
           if (!$env:WEB_EXT_API_KEY -or !$env:WEB_EXT_API_SECRET) { throw 'Configure both AMO signing secrets first.' }
-          & "$env:RUNNER_TEMP\lint\node_modules\.bin\web-ext.cmd" sign --source-dir dist\firefox\source --artifacts-dir dist\signed --channel unlisted --no-input --no-config-discovery --approval-timeout 900000
+          # web-ext saves .amo-upload-uuid in its source directory after zipping.
+          # Keep the reference tree pristine for the byte-for-byte check below.
+          Copy-Item -LiteralPath dist\firefox\source -Destination dist\submission -Recurse
+          & "$env:RUNNER_TEMP\lint\node_modules\.bin\web-ext.cmd" sign --source-dir dist\submission --artifacts-dir dist\signed --channel unlisted --no-input --no-config-discovery --approval-timeout 900000
           if ($LASTEXITCODE) { throw 'Signing did not complete. Check the submission in AMO before retrying.' }
           $result = @(Get-ChildItem -LiteralPath dist\signed -Filter '*.xpi' -File)
           if ($result.Count -ne 1) { throw 'Expected one signed XPI.' }
           Copy-Item -LiteralPath $result[0].FullName -Destination dist\NokiTrader-Firefox.xpi
+
+      - name: Retrieve the approved version from Mozilla without resubmitting
+        if: env.MODE == 'retrieve'
+        shell: pwsh
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: node tools/Get-SignedFirefox.mjs
 
       - name: Recover an existing Mozilla-signed asset without resubmitting
         if: env.MODE == 'recover'
@@ -109,7 +133,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ($env:MODE -eq 'sign') {
+          if ($env:MODE -in 'sign','retrieve') {
             gh release upload "v$env:VERSION" dist\NokiTrader-Firefox.xpi --repo $env:GITHUB_REPOSITORY
             if ($LASTEXITCODE) { throw 'Could not upload the signed asset.' }
           }
