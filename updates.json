@@ -3,9 +3,9 @@
     "noki-trader@pynoki.github.io": {
       "updates": [
         {
-          "version": "0.5.0",
-          "update_link": "https://github.com/PyNoki/Noki-Trader/releases/download/v0.5.0/NokiTrader-Firefox.xpi",
-          "update_hash": "sha256:3235b505a29c611d051cd3feb5c4c0fb17749866ffb1b7472dce98d96e8c66d7",
+          "version": "0.5.1",
+          "update_link": "https://github.com/PyNoki/Noki-Trader/releases/download/v0.5.1/NokiTrader-Firefox.xpi",
+          "update_hash": "sha256:1a4a6ed605e0ca6c5a1106eb34a391952f00decad1d17c17d23a37d53a9b47d6",
           "applications": {
             "gecko": {
               "strict_min_version": "140.0"
