@@ -83,6 +83,8 @@
     };
     if (restart) await stop(s,id,adapter);
     if (old) Object.assign(old,p); else s.presets.push(p);
+    // A successfully re-saved, detached preset has no failed tab to inspect.
+    if (old && !s.slots[id]) delete s.errors[id];
     if (restart) queue(s,id);
     return {id, duplicate:false, restart};
   }

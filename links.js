@@ -156,9 +156,7 @@
     return link;
   }
 
-  // The site may re-encode a search when switching Live on. Compare parsed
-  // JSON without relying on gzip bytes or object key order. Array order,
-  // primitive types and all fields outside the query matter.
+  // Compare decoded queries independently of gzip bytes and object key order.
   function sameJSON(a, b) {
     if (typeof a === 'number') return a === b && Number.isFinite(a) && Math.abs(a) <= Number.MAX_SAFE_INTEGER;
     if (a === b) return true;
@@ -168,18 +166,41 @@
       keys.every(key => Object.hasOwn(b, key) && sameJSON(a[key], b[key]));
   }
 
-  // Only normalize defaults on a freshly decoded, bounded price filter.
-  // A blank bound is omitted by reprice(). Keep zero, currency and all
-  // other fields intact, including a disabled group or a different cap.
-  function comparableBody(data) {
-    const {min,max}=getPrice(data.price);
-    if (min!==null || max!==null) {
-      const group=data.query.filters.trade_filters;
-      if (group.disabled===false) delete group.disabled;
-      if (data.price.min===null) delete data.price.min;
-      if (data.price.max===null) delete data.price.max;
+  function blankBounds(range) {
+    if (!record(range)) return;
+    for (const key of ['min','max']) {
+      if (range[key] === null || range[key] === '') delete range[key];
     }
-    return data.body===data.query ? {query:data.query} : data.body;
+  }
+
+  function normalizeStat(entry) {
+    if (entry.disabled === false) delete entry.disabled;
+    blankBounds(entry.value);
+    // A stat without bounds still requires that stat to be present.
+    if (entry.value === null || (record(entry.value) && !Object.keys(entry.value).length)) delete entry.value;
+  }
+
+  // Only modify the temporary decoded comparison copies. Trade can add
+  // blank form fields, even to a price that specifies only the currency.
+  function comparableBody(data) {
+    getPrice(data.price);
+    const { query } = data;
+    for (const group of Object.values(query.filters || {})) {
+      if (!record(group) || !record(group.filters)) continue;
+      if (group.disabled === false) delete group.disabled;
+      for (const filter of Object.values(group.filters)) blankBounds(filter);
+    }
+    if (Array.isArray(query.stats)) for (const group of query.stats) {
+      if (!record(group) || !Array.isArray(group.filters)) continue;
+      normalizeStat(group);
+      for (const row of group.filters) if (record(row)) normalizeStat(row);
+      // Every row of an AND group must match, in any display order. Keep
+      // duplicates and leave group order and positional lists untouched.
+      if (group.type === 'and' && group.filters.every(row => typeof row?.id === 'string')) {
+        group.filters.sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+      }
+    }
+    return data.body === query ? { query } : data.body;
   }
 
   async function equivalent(firstURL, secondURL) {

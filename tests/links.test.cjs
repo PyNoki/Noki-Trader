@@ -171,7 +171,50 @@ test('an omitted price bound can round-trip as null without changing any active 
   assert.equal(await equivalent(edited,link(restored)),false);
 });
 
-test('a different league, filter, sort, array order or metadata never inherits the saved search', async () => {
+test('currency-only searches retain required stats through Trade form defaults and AND row order', async () => {
+  const query = {
+    status: {option:'securable'},
+    stats: [{type:'and',filters:[
+      {id:'explicit.stat_1',value:{min:2},disabled:false},
+      {id:'explicit.stat_2'}, {id:'explicit.stat_3'}
+    ]}],
+    filters: {trade_filters:{filters:{price:{option:'divine'}}}},
+  };
+  const saved = link(query);
+  const restored = structuredClone(query);
+  const [group] = restored.stats;
+  delete group.filters[0].disabled;
+  group.disabled = false;
+  group.value = {};
+  group.filters[0].value.max = null;
+  group.filters[1].disabled = false;
+  group.filters[1].value = {};
+  group.filters[2].value = {min:null,max:null};
+  const trade = restored.filters.trade_filters;
+  trade.disabled = false;
+  Object.assign(trade.filters.price,{min:null,max:null});
+  assert.equal(await equivalent(saved,link(restored)),true);
+  group.filters.reverse();
+  assert.equal(await equivalent(saved,q({query:restored})),true);
+  assert.equal(await equivalent(link(restored)+'/live',saved),true);
+  assert.deepEqual((await parse(saved)).price,{currency:'divine',min:null,max:null});
+  assert.deepEqual(unpack(await reprice(saved,{max:'5'})).stats,query.stats);
+  for (const edit of [
+    g=>g.filters.pop(), g=>g.filters.shift(), g=>g.filters.push(g.filters[0]),
+    g=>{g.type='not';}, g=>{g.disabled=true;}, g=>{g.filters[1].disabled=true;},
+    g=>{g.filters[2].value.min=1;}, g=>{g.filters[0].value.min=0;},
+    g=>{g.filters[1].value.option=1;}, g=>{g.filters[1].value.extra=null;},
+    g=>{g.filters[0].id=g.filters[1].id;}, g=>{g.value.min=2;},
+    (_,t)=>{t.disabled=true;}, (_,t)=>{t.filters.price.max=0;},
+    (_,t)=>{t.filters.price.option='chaos';}, (_,t)=>{delete t.filters.price;},
+  ]) {
+    const copy=structuredClone(restored);
+    edit(copy.stats[0],copy.filters.trade_filters);
+    assert.equal(await equivalent(saved,link(copy)),false,edit.toString());
+  }
+});
+
+test('a different league, filter, sort, group order or metadata never inherits the saved search', async () => {
   const body = { query: structuredClone(item), sort: {price:'desc'}, extra: { flag: true } };
   body.query.stats.push({ type: 'not', filters: [] });
   const original = q(body);

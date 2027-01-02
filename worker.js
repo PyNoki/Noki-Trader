@@ -24,28 +24,37 @@ const same = (p,url) => p && p.liveUrl === route(url)?.liveUrl;
 function awaitingSearch(slot) {
   return slot && !slot.frameKey && slot.status==='waiting' && slot.activateBy>Date.now();
 }
-// During startup the tab can briefly show Trade's landing page. Keep the
-// reservation until the existing deadline, but never control a landing page.
+// Keep the reservation during Trade's initial navigation, including a brief
+// league landing when switching Live on. This never authorizes a control.
 function starting(p,slot,url) {
-  if(!p || !awaitingSearch(slot))return false;
+  if(!p || !slot || slot.frameKey || (!awaitingSearch(slot) &&
+    !(slot.status==='connecting' && Date.now()-slot.since<20000)))return false;
   if(!url || url==='about:blank')return !slot.document;
   const page=TradeLinks.landing(url);
   return !!page && !page.hash && (!page.league || page.league===route(p.liveUrl)?.league);
 }
-// Keep a rewritten URL only on this running tab. Never replace the saved
-// preset or trust a different search just because its league or title matches.
-function directMatch(p,slot,url) {
-  return !!p && (same(p,url) || (!!slot.resolvedLiveUrl && slot.resolvedLiveUrl===route(url)?.liveUrl));
+function provisional(p,slot,tab) {
+  if(!p || !awaitingSearch(slot) || !(tab.status==='loading' || tab.pendingUrl))return false;
+  const pending=route(tabUrl(tab));
+  return !!pending && pending.league===route(p.liveUrl)?.league;
 }
-async function verifyDirect(p,slot,url) {
+const unverified='Trader could not verify the loaded search. Your saved filters are unchanged.';
+// Keep a rewritten URL only on this running tab or frame. Never replace the saved
+// preset or trust a different search just because its league or title matches.
+function knownSearch(p,slot,url) {
   const current=route(url);
-  if(!p || !current || !slot || slot.frameKey)return false;
+  return !!(p && current && (current.liveUrl===p.liveUrl || current.liveUrl===slot.resolvedLiveUrl));
+}
+async function verifySearch(p,slot,url) {
+  const current=route(url);
+  if(!p || !current || !slot)return false;
   if(current.liveUrl===p.liveUrl){delete slot.resolvedLiveUrl;return true;}
   if(current.liveUrl===slot.resolvedLiveUrl)return true;
   if(!await TradeLinks.equivalent(p.liveUrl,url))return false;
   slot.resolvedLiveUrl=current.liveUrl;
   return true;
 }
+const verifyDirect=(p,slot,url)=>!slot?.frameKey && verifySearch(p,slot,url);
 async function countExternal(s, tabs) {
   if (!tabs) tabs = await tradeTabs();
   s.external = tabs.filter(t=>!owner(s,t.id) && isLive(tabUrl(t)) && route(tabUrl(t))).length;
@@ -280,7 +289,7 @@ const adapter = {
     if(!bulk)disarmPage(slot);
     await press(slot,p,false);
     const after=await readTab(t.id);
-    if (!after || !directMatch(p,slot,tabUrl(after))) return;
+    if (!after || !knownSearch(p,slot,tabUrl(after))) return;
     await ext.tabs.remove(t.id).catch(async () => {
       if (await readTab(t.id)) throw Error('Could not stop a search. Try Stop again.');
     });
@@ -467,11 +476,11 @@ async function dashboard(s,c,sender) {
       }
       const t = await readTab(slot.tab);
       const preset=E.find(s,id);
-      if (t && starting(preset,slot,tabUrl(t))) continue;
+      if (t && (starting(preset,slot,tabUrl(t)) || provisional(preset,slot,t))) continue;
       if (!t || !await verifyDirect(preset,slot,tabUrl(t))) {
         disarmPage(slot);
         E.forget(s,id);
-        if(t)s.errors[id]='This tab left the saved search. Open the preset link to check its filters.';
+        if(t)s.errors[id]=unverified;
       }
       else if (t.discarded || t.frozen) suspended(s,t.id);
     }
@@ -524,11 +533,13 @@ async function content(s,c,sender,received=Date.now(),knownTab) {
   if(opening && (starting(preset,slot,tab.url) || (tab.pendingUrl && tab.pendingUrl!==tab.url)) &&
       route(sender.url))return {managed:false,retry:true};
   if(!official(tab.url))return;
-  const managed = id && (child ? (hubMatch(s,tab) || (c.type==='hello' && await confirmHost(s,tab))) && same(preset,sender.url) &&
-    (slot.frameId==null || slot.frameId===sender.frameId) : !slot.frameKey &&
-    tabUrl(tab)===tab.url && (directMatch(preset,slot,tab.url) || await verifyDirect(preset,slot,tab.url)));
-  const currentSender=managed && (child ? same(preset,sender.url) : directMatch(preset,slot,sender.url));
-  if(opening && managed && !currentSender && await TradeLinks.equivalent(preset.liveUrl,sender.url))
+  const managed = id && (child ? (hubMatch(s,tab) || (c.type==='hello' && await confirmHost(s,tab))) &&
+    (slot.frameId==null || slot.frameId===sender.frameId) &&
+    await verifySearch(preset,slot,sender.url) :
+    tabUrl(tab)===tab.url && await verifyDirect(preset,slot,tab.url));
+  const currentSender=managed && knownSearch(preset,slot,sender.url);
+  if(opening && !currentSender && (managed || provisional(preset,slot,tab)) &&
+      await TradeLinks.equivalent(preset.liveUrl,sender.url))
     return {managed:false,retry:true};
   if(child && !managed)return;
   if(managed && (tab.frozen || tab.discarded)){suspended(s,tab.id);return;}
@@ -650,7 +661,7 @@ ext.runtime.onMessage.addListener((c,sender,reply)=>{
       const x=cache.slots[id];
       return x.tab===sender.tab.id && x.document===key && (x.frameId||0)===sender.frameId && x.frameKey===c.frameKey;
     });
-    if(id && cache.slots[id].status==='live' && directMatch(E.find(cache,id),cache.slots[id],sender.url)){
+    if(id && cache.slots[id].status==='live' && knownSearch(E.find(cache,id),cache.slots[id],sender.url)){
       reports.set(c.type+':'+key,{id,c,sender,at:received});
       if(!reportTimer)reportTimer=setTimeout(flushReports,120);
       return respond(Promise.resolve(),reply);
@@ -719,7 +730,7 @@ ext.tabs.onUpdated.addListener((tabId,change,tab)=>{
     const slot=s.slots[id], url=tabUrl(current);
     if(current.discarded || current.frozen){suspended(s,tabId);return;}
     const preset=E.find(s,id);
-    if(starting(preset,slot,url))return;
+    if(starting(preset,slot,url) || provisional(preset,slot,current))return;
     // tabs.onUpdated can arrive out of order. A late about:blank, login or
     // loading event must not retire the current search or reset a live feed.
     // New documents are detected by their own hello and document key.
@@ -730,7 +741,7 @@ ext.tabs.onUpdated.addListener((tabId,change,tab)=>{
         s.auth='signedOut';
         if(!s.queue.includes(id))s.queue.unshift(id);
       } else {
-        s.errors[id] = 'This tab left the saved search. Open the preset link to check its filters.';
+        s.errors[id] = unverified;
       }
       await countExternal(s);
       await resultConfig(tabId,{managed:false});

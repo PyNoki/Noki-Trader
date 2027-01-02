@@ -1496,6 +1496,96 @@ async function editedTablet(b) {
 }
 
 for (const [name,opts] of [['Chrome',{}],['Firefox',{firefox:true,documentIds:false}]]) {
+  for (const packed of [false,true]) test(name+' follows a currency-only search with blank stat fields in '+(packed?'a frame':'a tab'),async()=>{
+    const b=browser({...opts,packed});
+    const dash=b.addTab(b.chrome.runtime.getURL('dashboard.html'),22,true);
+    const query={status:{option:'securable'},stats:[{type:'and',filters:[
+      {id:'explicit.stat_1',value:{min:2},disabled:false},{id:'explicit.stat_2'},{id:'explicit.stat_3'}
+    ]}],filters:{trade_filters:{filters:{price:{option:'divine'}}}}};
+    const url=share(query);
+    const {id}=await b.call(dash,{type:'save',url});
+    await b.call(dash,{type:'start',id});
+    const t=b.tabs.get((await b.state(dash)).slots[id].tab);
+    const [frame]=b.frames.values();
+    const page=frame||t;
+    assert.equal(page.url,url);
+    delete query.stats[0].filters[0].disabled;
+    query.stats[0].filters[1].value={};
+    query.filters.trade_filters.filters.price.min=null;
+    page.url=share(query,1);
+    if(!packed)b.chrome.tabs.onUpdated.emit(t.id,{url:t.url},t);
+    assert.deepEqual((await b.state(dash)).errors,{});
+    const button=liveButton(),view=await b.bridge(t,button,frame);
+    await b.state(dash);
+    await b.advance(300);
+    assert.equal((await b.state(dash)).slots[id].status,'connecting');
+    assert.equal(button.clicks,1);
+    assert.equal(b.messages.find(m=>m.type==='liveControl').liveUrl,page.url+'/live');
+    await view.report({status:'live'});
+    const live=await b.state(dash);
+    assert.equal(live.slots[id].status,'live');
+    assert.equal(live.presets[0].url,url);
+    if(!packed){
+      query.stats[0].filters.pop();
+      t.url=share(query);
+      b.chrome.tabs.onUpdated.emit(t.id,{url:t.url},t);
+      assert.ok((await b.state(dash)).errors[id]);
+      await b.call(dash,{type:'save',id,url});
+      const reset=await b.state(dash);
+      assert.deepEqual(reset.errors,{});
+      assert.deepEqual(reset.slots,{});
+      assert.equal(button.clicks,1);
+      assert.deepEqual(b.removed,[]);
+    }
+  });
+
+  test(name+' waits through an intermediate URL without giving it control or losing the saved filters',async()=>{
+    const b=browser(opts), {dash,id,t,saved}=await editedTablet(b);
+    const change=(url,status)=>{
+      Object.assign(t,{url,status});
+      b.chrome.tabs.onUpdated.emit(t.id,{url,status},t);
+    };
+    change(saved.previousUrl,'loading');
+    const wrong=liveButton();
+    await b.bridge(t,wrong);
+    await b.advance(300);
+    assert.equal(wrong.clicks,0);
+    assert.equal((await b.state(dash)).slots[id]?.status,'waiting');
+    change(saved.url,'complete');
+    const button=liveButton(),view=await b.bridge(t,button);
+    await b.state(dash);
+    await b.advance(300);
+    assert.equal(button.clicks,1);
+    change(prefix.slice(0,-1),'loading');
+    assert.equal((await b.state(dash)).slots[id]?.status,'connecting');
+    change(saved.url+'/live','complete');
+    await view.report({status:'live'});
+    const live=await b.state(dash);
+    assert.deepEqual(live.errors,{});
+    assert.equal(live.slots[id].status,'live');
+    assert.equal(button.clicks,1);
+    assert.equal(wrong.clicks,0);
+  });
+
+  test(name+' rejects a changed search when loading completes or the original deadline expires',async()=>{
+    for(const finished of [true,false]){
+      const b=browser(opts), {dash,id,t,saved}=await editedTablet(b);
+      t.url=saved.previousUrl;
+      t.status='loading';
+      b.chrome.tabs.onUpdated.emit(t.id,{url:t.url},t);
+      assert.deepEqual((await b.state(dash)).errors,{});
+      if(finished){
+        t.status='complete';
+        b.chrome.tabs.onUpdated.emit(t.id,{status:t.status},t);
+      }else await b.advance(20001);
+      const result=await b.state(dash);
+      assert.ok(result.errors[id]);
+      assert.ok(!result.slots[id]);
+      assert.deepEqual(b.removed,[]);
+      assert.ok(!b.messages.some(x=>x.type==='liveControl'));
+    }
+  });
+
   test(name+' keeps a 25 to 35 Divine edit through league navigation and a re-encoded result',async()=>{
     const b=browser(opts), {dash,id,t,saved,query}=await editedTablet(b);
     t.url=prefix.slice(0,-1);
